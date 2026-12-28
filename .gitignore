@@ -1,0 +1,22 @@
+/build/
+/.cache/
+/.qt/
+CMakeUserPresets.json
+*.user
+*.qmlc
+*.jsc
+.DS_Store
+compile_commands.json
+
+# Local AI development tools
+/.claude/
+/.cursor/
+
+.env
+.env.*
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log
+core
+core.*

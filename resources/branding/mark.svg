@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="perflens.">
+  <path d="M6 6H30V14H14V30H6Z" fill="#191919"/>
+  <path d="M34 6H58V30H50V14H34Z" fill="#E8E7E2" stroke="#191919" stroke-width="1.5"/>
+  <path d="M6 34H14V50H30V58H6Z" fill="#E8E7E2" stroke="#191919" stroke-width="1.5"/>
+  <path d="M50 34H58V58H34V50H50Z" fill="#191919"/>
+  <path d="M32 8V18M32 46V56M8 32H18M46 32H56" stroke="#191919" stroke-width="1.5"/>
+  <path d="M32 22L42 32L32 42L22 32Z" fill="#C9242E"/>
+</svg>

@@ -1,0 +1,14 @@
+{
+  "file_format_version": "1.2.0",
+  "layer": {
+    "name": "VK_LAYER_PERFLENS_frame_capture",
+    "type": "GLOBAL",
+    "library_path": "./@CMAKE_SHARED_LIBRARY_PREFIX@perflens_frame_layer@CMAKE_SHARED_LIBRARY_SUFFIX@",
+    "api_version": "1.4.0",
+    "implementation_version": "1",
+    "description": "PerfLens explicit Vulkan presentation capture",
+    "functions": {
+      "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion"
+    }
+  }
+}

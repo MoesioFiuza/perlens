@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=perflens.
+Comment=Linux Performance Instrumentation
+Exec=perflens
+Icon=perflens
+Terminal=false
+Categories=System;Monitor;
+Keywords=performance;telemetry;linux;

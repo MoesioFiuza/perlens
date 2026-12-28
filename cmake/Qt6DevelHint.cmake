@@ -1,0 +1,8 @@
+function(perflens_qt6_devel_hint)
+    message(STATUS "PerfLens requer os pacotes de desenvolvimento do Qt 6 (cabeçalhos, moc, cmake).")
+    message(STATUS "No Fedora, instale manualmente:")
+    message(STATUS "  sudo dnf install gcc-c++ cmake ninja-build \\")
+    message(STATUS "    qt6-qtbase-devel qt6-qtdeclarative-devel \\")
+    message(STATUS "    qt6-qtshadertools-devel qt6-qtsvg-devel")
+    message(STATUS "Este projeto não instala dependências automaticamente.")
+endfunction()
