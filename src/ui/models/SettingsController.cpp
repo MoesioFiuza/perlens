@@ -46,6 +46,15 @@ void SettingsController::setIntervalMs(int value) {
     emit intervalMsChanged();
 }
 
+void SettingsController::setGraphicProfile(bool value) {
+    if (graphic_profile_ == value) {
+        return;
+    }
+    graphic_profile_ = value;
+    save();
+    emit graphicProfileChanged();
+}
+
 void SettingsController::setBackgroundCollection(bool value) {
     if (background_collection_ == value) {
         return;
@@ -63,6 +72,7 @@ void SettingsController::load() {
     dark_ = settings_.value(QStringLiteral("ui/dark"), false).toBool();
     reduce_motion_ = settings_.value(QStringLiteral("ui/reduceMotion"), false).toBool();
     interval_ms_ = settings_.value(QStringLiteral("telemetry/intervalMs"), 1000).toInt();
+    graphic_profile_ = settings_.value(QStringLiteral("telemetry/graphicProfile"), false).toBool();
     background_collection_ = settings_.value(QStringLiteral("telemetry/backgroundCollection"), true).toBool();
 }
 
@@ -70,6 +80,7 @@ void SettingsController::save() {
     settings_.setValue(QStringLiteral("ui/dark"), dark_);
     settings_.setValue(QStringLiteral("ui/reduceMotion"), reduce_motion_);
     settings_.setValue(QStringLiteral("telemetry/intervalMs"), interval_ms_);
+    settings_.setValue(QStringLiteral("telemetry/graphicProfile"), graphic_profile_);
     settings_.setValue(QStringLiteral("telemetry/backgroundCollection"), background_collection_);
     settings_.sync();
 }

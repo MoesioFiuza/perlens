@@ -18,6 +18,10 @@ std::vector<ApiSymbol> public_api_v1() {
         {"ctx:processes", "ctx:processes()", "lista", "Até 8 processos: pid, name, cpu, memory. Sem IO bruto extra."},
         {"ctx:storage", "ctx:storage()", "lista",
          "Discos: id, IOPS, fila, busy_percent, busy_percent_raw, latência leitura."},
+        {"ctx:frame_event", "ctx:frame_event()", "tabela|nil",
+         "Só na investigação de frame: kind, window_seconds, posterior_complete. nil no tick normal."},
+        {"ctx:region", "ctx:region(which[, metric])", "lista|nil",
+         "which: before, event, after. Estatísticas agregadas, sem séries brutas. nil fora da investigação."},
     };
 }
 

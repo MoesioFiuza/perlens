@@ -10,6 +10,7 @@ class SettingsController final : public QObject {
     Q_PROPERTY(bool reduceMotion READ reduceMotion WRITE setReduceMotion NOTIFY reduceMotionChanged)
     Q_PROPERTY(bool demonstration READ demonstration NOTIFY demonstrationChanged)
     Q_PROPERTY(int intervalMs READ intervalMs WRITE setIntervalMs NOTIFY intervalMsChanged)
+    Q_PROPERTY(bool graphicProfile READ graphicProfile WRITE setGraphicProfile NOTIFY graphicProfileChanged)
     Q_PROPERTY(bool backgroundCollection READ backgroundCollection WRITE setBackgroundCollection NOTIFY backgroundCollectionChanged)
     Q_PROPERTY(QString configPath READ configPath CONSTANT)
 
@@ -27,6 +28,9 @@ public:
 
     [[nodiscard]] int intervalMs() const { return interval_ms_; }
     void setIntervalMs(int value);
+    [[nodiscard]] bool graphicProfile() const { return graphic_profile_; }
+    void setGraphicProfile(bool value);
+    [[nodiscard]] int collectionIntervalMs() const { return graphic_profile_ ? 250 : interval_ms_; }
 
     [[nodiscard]] bool backgroundCollection() const { return background_collection_; }
     void setBackgroundCollection(bool value);
@@ -40,6 +44,7 @@ signals:
     void reduceMotionChanged();
     void demonstrationChanged();
     void intervalMsChanged();
+    void graphicProfileChanged();
     void backgroundCollectionChanged();
 
 private:
@@ -51,6 +56,7 @@ private:
     bool reduce_motion_{false};
     bool demonstration_{false};
     int interval_ms_{1000};
+    bool graphic_profile_{false};
     bool background_collection_{true};
     QString config_path_;
 };

@@ -122,11 +122,15 @@ int main(int argc, char* argv[]) {
         QCoreApplication::applicationFilePath().toStdString());
     lua_studio.setWorkerBinary(QString::fromStdString(worker));
     settings.setDemonstration(demo);
-    telemetry.setIntervalMs(settings.intervalMs());
+    frameTrace.setTelemetry(&telemetry);
+    telemetry.setIntervalMs(settings.collectionIntervalMs());
     telemetry.setSessions(&sessions);
 
     QObject::connect(&settings, &SettingsController::intervalMsChanged, &telemetry, [&] {
-        telemetry.setIntervalMs(settings.intervalMs());
+        telemetry.setIntervalMs(settings.collectionIntervalMs());
+    });
+    QObject::connect(&settings, &SettingsController::graphicProfileChanged, &telemetry, [&] {
+        telemetry.setIntervalMs(settings.collectionIntervalMs());
     });
     telemetry.setBackgroundCollection(settings.backgroundCollection());
     QObject::connect(&settings, &SettingsController::backgroundCollectionChanged, &telemetry, [&] {

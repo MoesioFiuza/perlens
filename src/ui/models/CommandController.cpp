@@ -20,6 +20,7 @@ void CommandController::bind(SettingsController* settings, SessionController* se
         QObject::connect(settings_, &SettingsController::darkChanged, this, [this] { rebuild(); });
         QObject::connect(settings_, &SettingsController::reduceMotionChanged, this, [this] { rebuild(); });
         QObject::connect(settings_, &SettingsController::backgroundCollectionChanged, this, [this] { rebuild(); });
+        QObject::connect(settings_, &SettingsController::graphicProfileChanged, this, [this] { rebuild(); });
     }
     if (sessions_) {
         QObject::connect(sessions_, &SessionController::recordingChanged, this, [this] { rebuild(); });
@@ -72,6 +73,10 @@ void CommandController::rebuild() {
                                                                         : QObject::tr("Pausar coleta"),
                             QObject::tr("Sistema"), QString(), telemetry_ != nullptr));
     catalog_.push_back(make(QStringLiteral("collect.background"), QObject::tr("Coleta em segundo plano"),
+                            QObject::tr("Sistema"), QString(), settings_ != nullptr));
+    catalog_.push_back(make(QStringLiteral("collect.graphic"),
+                            settings_ && settings_->graphicProfile() ? QObject::tr("Perfil normal de coleta")
+                                                                     : QObject::tr("Perfil gráfico"),
                             QObject::tr("Sistema"), QString(), settings_ != nullptr));
     catalog_.push_back(make(QStringLiteral("view.theme"),
                             settings_ && settings_->dark() ? QObject::tr("Tema claro") : QObject::tr("Tema escuro"),
@@ -218,6 +223,8 @@ void CommandController::execute(const QString& id) {
         telemetry_->setPaused(!telemetry_->collectionPaused());
     } else if (id == QLatin1String("collect.background") && settings_) {
         settings_->setBackgroundCollection(!settings_->backgroundCollection());
+    } else if (id == QLatin1String("collect.graphic") && settings_) {
+        settings_->setGraphicProfile(!settings_->graphicProfile());
     } else if (id == QLatin1String("view.theme") && settings_) {
         settings_->toggleTheme();
     } else if (id == QLatin1String("view.motion") && settings_) {

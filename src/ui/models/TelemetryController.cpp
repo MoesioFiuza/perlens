@@ -145,6 +145,24 @@ void TelemetryController::setIntervalMs(int ms) {
     emit snapshotChanged();
 }
 
+std::vector<std::pair<std::int64_t, double>> TelemetryController::copyHistory(const std::string& id) const {
+    const auto values = history_.values(id);
+    const auto times = history_.times(id);
+    std::vector<std::pair<std::int64_t, double>> out;
+    const auto n = std::min(values.size(), times.size());
+    out.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        if (times[i] > 0) {
+            out.emplace_back(times[i], values[i]);
+        }
+    }
+    return out;
+}
+
+std::vector<perflens::core::ProcessRecord> TelemetryController::copyProcesses() const {
+    return last_processes_;
+}
+
 QString TelemetryController::appVersion() const {
     return QString::fromUtf8(perflens::core::kAppVersion);
 }
@@ -708,6 +726,7 @@ void TelemetryController::applySnapshot(perflens::core::TelemetrySnapshot snapsh
     }
     devices_ = std::move(devices);
 
+    last_processes_ = snapshot.processes;
     ++apply_tick_;
     if (visible_panel_ == 0 || visible_panel_ == 6 || (apply_tick_ % 5) == 0) {
         processes_.replace(snapshot.processes);

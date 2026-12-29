@@ -8,6 +8,7 @@ extern "C" {
 #include <algorithm>
 #include <chrono>
 #include <sstream>
+#include <string_view>
 
 namespace perflens::diagnostics {
 namespace {
@@ -380,6 +381,10 @@ void DiagnosticEngine::install_ctx(lua_State* L, EvalFrame* eval) {
     lua_setfield(L, -2, "storage");
     lua_pushcfunction(L, l_entities);
     lua_setfield(L, -2, "entities");
+    lua_pushcfunction(L, l_frame_event);
+    lua_setfield(L, -2, "frame_event");
+    lua_pushcfunction(L, l_region);
+    lua_setfield(L, -2, "region");
 }
 
 int DiagnosticEngine::l_entities(lua_State* L) {
@@ -464,9 +469,65 @@ void DiagnosticEngine::close_missing(const std::vector<std::string>& seen,
     }
 }
 
+int DiagnosticEngine::l_frame_event(lua_State* L) {
+    auto* f = frame(L);
+    if (!f || !f->frame_ctx) {
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_newtable(L);
+    lua_pushstring(L, f->frame_ctx->kind.c_str());
+    lua_setfield(L, -2, "kind");
+    lua_pushinteger(L, f->frame_ctx->window_seconds);
+    lua_setfield(L, -2, "window_seconds");
+    lua_pushboolean(L, f->frame_ctx->posterior_complete ? 1 : 0);
+    lua_setfield(L, -2, "posterior_complete");
+    return 1;
+}
+
+int DiagnosticEngine::l_region(lua_State* L) {
+    auto* f = frame(L);
+    const int o = self_off(L);
+    const char* which = luaL_optstring(L, 1 + o, "event");
+    const char* metric = luaL_optstring(L, 2 + o, nullptr);
+    if (!f || !f->frame_ctx) {
+        lua_pushnil(L);
+        return 1;
+    }
+    const std::vector<FrameRegionLua>* rows = &f->frame_ctx->during;
+    if (std::string_view(which) == "before") {
+        rows = &f->frame_ctx->before;
+    } else if (std::string_view(which) == "after") {
+        rows = &f->frame_ctx->after;
+    }
+    lua_newtable(L);
+    int i = 1;
+    for (const auto& r : *rows) {
+        if (metric && r.metric != metric) {
+            continue;
+        }
+        lua_newtable(L);
+        lua_pushstring(L, r.metric.c_str());
+        lua_setfield(L, -2, "metric");
+        lua_pushinteger(L, static_cast<lua_Integer>(r.n));
+        lua_setfield(L, -2, "n");
+        lua_pushnumber(L, r.median);
+        lua_setfield(L, -2, "median");
+        lua_pushnumber(L, r.mean);
+        lua_setfield(L, -2, "mean");
+        lua_pushboolean(L, r.complete ? 1 : 0);
+        lua_setfield(L, -2, "complete");
+        lua_rawseti(L, -2, i++);
+        if (metric) {
+            break;
+        }
+    }
+    return 1;
+}
+
 bool DiagnosticEngine::run_rule(LoadedRule& rule, const core::TelemetrySnapshot& snapshot,
                                 const temporal::TemporalEngine& engine, std::int64_t now_ns,
-                                std::vector<std::string>& seen) {
+                                std::vector<std::string>& seen, const FrameLuaContext* frame_ctx) {
     auto* L = rule.lua->state();
     lua_getfield(L, LUA_REGISTRYINDEX, "perflens.rule");
     lua_getfield(L, -1, "evaluate");
@@ -475,7 +536,7 @@ bool DiagnosticEngine::run_rule(LoadedRule& rule, const core::TelemetrySnapshot&
         lua_pop(L, 1);
         return false;
     }
-    EvalFrame eval{&snapshot, &engine};
+    EvalFrame eval{&snapshot, &engine, frame_ctx};
     install_ctx(L, &eval);
     if (!rule.lua->pcall(1, 1)) {
         return false;
@@ -538,6 +599,9 @@ void DiagnosticEngine::evaluate(const core::TelemetrySnapshot& snapshot,
     for (std::size_t n = 0; n < rules_.size(); ++n) {
         auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         auto& rule = rules_[(offset + n) % rules_.size()];
+        if (rule.meta.category == "frame") {
+            continue;
+        }
         RuleTiming timing;
         timing.id = rule.meta.id;
         timing.disabled = rule.disabled;
@@ -615,6 +679,21 @@ void DiagnosticEngine::evaluate(const core::TelemetrySnapshot& snapshot,
     close_missing(seen, ran, now_ns);
     stats_.total_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+void DiagnosticEngine::evaluate_frame(const core::TelemetrySnapshot& snapshot,
+                                      const temporal::TemporalEngine& engine,
+                                      const FrameLuaContext& frame) {
+    const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            snapshot.monotonic_ts.time_since_epoch())
+                            .count();
+    std::vector<std::string> seen;
+    for (auto& rule : rules_) {
+        if (rule.disabled || rule.meta.category != "frame") {
+            continue;
+        }
+        run_rule(rule, snapshot, engine, now_ns, seen, &frame);
+    }
 }
 
 } // namespace perflens::diagnostics

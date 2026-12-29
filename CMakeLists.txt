@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(PerfLens VERSION 0.7.2 LANGUAGES C CXX)
+project(PerfLens VERSION 0.7.3 LANGUAGES C CXX)
 
 # i18n: fonte pt_BR via qsTr (I18n.qml) e QObject::tr (C++).
 # Extração futura: lupdate src -ts src/ui/i18n/perflens_en.ts
@@ -92,6 +92,8 @@ target_link_libraries(perflens_core PUBLIC lua54 m SQLite3::SQLite3 Threads::Thr
 
 add_executable(perflens_core_check src/app/core_check.cpp)
 target_link_libraries(perflens_core_check PRIVATE perflens_core)
+add_executable(perflens-frame-correlation-check tests/frame_correlation.cpp)
+target_link_libraries(perflens-frame-correlation-check PRIVATE perflens_core)
 
 option(PERFLENS_NATIVE_CAPTURE "Build the local Vulkan explicit layer and diagnostic receiver" OFF)
 if(PERFLENS_NATIVE_CAPTURE)

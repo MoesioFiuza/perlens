@@ -1,6 +1,8 @@
 #include "FrameTraceModel.hpp"
 #include "SessionController.hpp"
+#include "TelemetryController.hpp"
 #include "frames/ExactAnalytics.hpp"
+#include "frames/Investigate.hpp"
 
 #include <QClipboard>
 #include <QCoreApplication>
@@ -10,6 +12,8 @@
 #include <QStandardPaths>
 #include <cmath>
 #include <limits>
+#include <string_view>
+#include <tuple>
 
 namespace {
 using namespace perflens::frames;
@@ -125,6 +129,7 @@ QVariantMap render(const TraceData& data, const StreamKey& key, Bounds span, dou
         events.push_back(QVariantMap{{"kind", int(e.kind)}, {"start", rel(e.start, origin)},
             {"duration", (e.end - e.start) / 1e6}, {"peak", e.peak_ms}, {"n", e.intervals},
             {"threshold", e.threshold_ms}, {"median", e.reference_ms}, {"mad", e.mad_ms},
+            {"id", QString::number(qulonglong(e.start)) + ":" + QString::number(int(e.kind))},
             {"severity", e.threshold_ms > 0 ? e.peak_ms/e.threshold_ms : 0.}});
     }
     QVariantMap inspect;
@@ -167,13 +172,91 @@ QVariantMap render(const TraceData& data, const StreamKey& key, Bounds span, dou
 }
 }
 
+QVariantMap regionMap(const perflens::frames::RegionStats& r) {
+    return {{"n", qulonglong(r.n)}, {"mean", r.mean}, {"median", r.median}, {"min", r.min},
+            {"max", r.max}, {"p95", r.p95}, {"p95Valid", r.p95_valid}, {"complete", r.complete}};
+}
+
+QVariantMap packInvestigation(const perflens::frames::InvestigationResult& r, const QStringList& visible) {
+    QVariantList hypos, evidence, charts, assoc, limits, series;
+    for (const auto& h : r.hypotheses) {
+        QVariantList met, miss, contrary;
+        for (const auto& s : h.met) met.push_back(QString::fromStdString(s));
+        for (const auto& s : h.missing) miss.push_back(QString::fromStdString(s));
+        for (const auto& s : h.contrary) contrary.push_back(QString::fromStdString(s));
+        hypos.push_back(QVariantMap{{"id", QString::fromStdString(h.id)},
+            {"title", QString::fromStdString(h.title)}, {"support", QString::fromUtf8(to_string(h.support))},
+            {"observation", QString::fromStdString(h.observation)},
+            {"interpretation", QString::fromStdString(h.interpretation)},
+            {"met", met}, {"missing", miss}, {"contrary", contrary}});
+    }
+    for (const auto& e : r.evidence) {
+        evidence.push_back(QVariantMap{{"id", QString::fromStdString(e.id)},
+            {"metric", QString::fromStdString(e.metric)}, {"entity", QString::fromStdString(e.entity)},
+            {"reference", e.reference}, {"observed", e.observed}, {"delta", e.delta},
+            {"relative", e.relative}, {"n", qulonglong(e.observations)}, {"available", e.available},
+            {"favorable", e.favorable}, {"limitation", QString::fromStdString(e.limitation)},
+            {"resolutionNs", qlonglong(e.resolution_ns)}});
+    }
+    for (const auto& c : r.charts) {
+        series.push_back(QString::fromStdString(c.id));
+        if (!visible.isEmpty() && !visible.contains(QString::fromStdString(c.id))) continue;
+        QVariantList values, times;
+        for (const auto& p : c.points) {
+            values.push_back(p.value);
+            times.push_back(qlonglong(p.monotonic_ns));
+        }
+        charts.push_back(QVariantMap{{"id", QString::fromStdString(c.id)},
+            {"unit", QString::fromStdString(c.unit)}, {"rate", c.rate},
+            {"resolutionNs", qlonglong(c.resolution_ns)},
+            {"limitation", QString::fromStdString(c.limitation)}, {"values", values}, {"times", times}});
+    }
+    for (const auto& a : r.associations) {
+        assoc.push_back(QVariantMap{{"a", QString::fromStdString(a.metric_a)},
+            {"b", QString::fromStdString(a.metric_b)}, {"pearson", a.pearson}, {"spearman", a.spearman},
+            {"pairs", qulonglong(a.pairs)}, {"valid", a.valid}, {"lag", a.lag_steps},
+            {"reason", QString::fromStdString(a.reason)},
+            {"limitation", QString::fromStdString(a.limitation)}});
+    }
+    for (const auto& l : r.limitations) limits.push_back(QString::fromStdString(l));
+    QVariantMap process;
+    if (r.process) {
+        process = {{"pid", r.process->pid}, {"starttime", qulonglong(r.process->starttime)},
+                   {"name", QString::fromStdString(r.process->name)}, {"confirmed", r.process->confirmed},
+                   {"limitation", QString::fromStdString(r.process->limitation)}};
+    }
+    return {{"open", true}, {"busy", false}, {"window", r.window_seconds},
+            {"eventId", QString::fromStdString(r.event_id)},
+            {"stream", QString::fromStdString(r.stream_id)},
+            {"session", QString::fromStdString(r.session_id)},
+            {"preliminary", r.preliminary}, {"posteriorComplete", r.posterior_complete},
+            {"before", regionMap(r.frames_before)}, {"event", regionMap(r.frames_event)},
+            {"after", regionMap(r.frames_after)}, {"hypotheses", hypos}, {"evidence", evidence},
+            {"charts", charts}, {"associations", assoc}, {"limitations", limits},
+            {"process", process}, {"series", series}, {"visible", visible},
+            {"domainStart", qlonglong(r.before_start)}, {"domainEnd", qlonglong(r.after_end)},
+            {"origin", qulonglong(r.origin_ns)}};
+}
+
+constexpr const char* kInvMetrics[] = {
+    "gpu.utilization", "cpu.utilization", "cpu.frequency", "memory.used_ratio", "vram.used_ratio",
+    "gtt.used_ratio", "storage.read_bytes_per_s", "cpu.pressure.some.avg10",
+    "memory.pressure.some.avg10", "storage.pressure.some.avg10", "gpu.temperature", "cpu.temperature.package"};
+
+bool isRate(std::string_view id) {
+    return id.find("per_s") != std::string_view::npos || id.find("bytes_per") != std::string_view::npos;
+}
+
 FrameTraceModel::FrameTraceModel(SessionController& sessions) : sessions_(sessions) {
     timer_.setInterval(250);
     connect(&timer_, &QTimer::timeout, this, &FrameTraceModel::tick);
 }
+void FrameTraceModel::setTelemetry(TelemetryController* telemetry) { telemetry_ = telemetry; }
 FrameTraceModel::~FrameTraceModel() {
     if (cancelled_) cancelled_->store(true);
+    if (invCancel_) invCancel_->store(true);
     if (task_.valid()) task_.wait();
+    if (invTask_.valid()) invTask_.wait();
 }
 QVariantMap FrameTraceModel::launcher() const {
     const QString path = QCoreApplication::applicationDirPath() + "/perflens-run";
@@ -217,12 +300,12 @@ void FrameTraceModel::setActive(bool on) {
 void FrameTraceModel::setSource(const QString& id) {
     if (source_ == id) return;
     source_ = id; selected_.clear(); streams_.clear(); following_ = true; inspect_ = -1;
-    emit streamsChanged(); invalidate(true);
+    emit streamsChanged(); closeInvestigation(); invalidate(true);
 }
 void FrameTraceModel::select(const QString& key) {
     if (selected_ == key || !parseKey(key)) return;
     selected_ = key; following_ = true; inspect_ = -1;
-    invalidate(true);
+    closeInvestigation(); invalidate(true);
 }
 void FrameTraceModel::navigate(double a, double b) {
     if (!std::isfinite(a) || !std::isfinite(b) || b <= a) return;
@@ -283,6 +366,18 @@ void FrameTraceModel::tick() {
         }
         emit changed();
     }
+    if (invTask_.valid() && invTask_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        try {
+            auto packed = invTask_.get();
+            if (!invCancel_ || !invCancel_->load()) {
+                investigation_ = std::move(packed);
+                emit investigationChanged();
+            }
+        } catch (const std::exception&) {
+            investigation_ = {{"open", true}, {"busy", false}, {"error", tr("Investigação indisponível")}};
+            emit investigationChanged();
+        }
+    }
     bool refreshLive{};
 #ifdef PERFLENS_NATIVE_CAPTURE_ENABLED
     refreshLive = source_.isEmpty() && sessions_.frameCapture();
@@ -336,6 +431,7 @@ void FrameTraceModel::submit() {
             out.view.insert("writer", recorderState);
             out.view.insert("publicationMs", latency.nsecsElapsed() / 1e6);
             out.view.insert("following", following);
+            out.view.insert("originNs", qulonglong(data.origin));
         };
         if (source.isEmpty() && !demo) {
 #ifdef PERFLENS_NATIVE_CAPTURE_ENABLED
@@ -581,4 +677,195 @@ void FrameTraceModel::submit() {
         return out;
     });
     emit changed();
+}
+
+void FrameTraceModel::closeInvestigation() {
+    if (invCancel_) invCancel_->store(true);
+    invToken_++;
+    investigation_ = {};
+    emit investigationChanged();
+}
+
+void FrameTraceModel::investigate(double start, double durationMs, int kind, int windowSeconds) {
+    if (!std::isfinite(start) || start < 0) return;
+    invStart_ = start;
+    invDuration_ = std::max(0.0, durationMs);
+    invKind_ = kind;
+    invWindow_ = perflens::frames::clamp_window(windowSeconds ? windowSeconds : invWindow_);
+    investigation_ = {{"open", true}, {"busy", true}, {"window", invWindow_}};
+    emit investigationChanged();
+    runInvestigation();
+}
+
+void FrameTraceModel::setInvestigationWindow(int windowSeconds) {
+    invWindow_ = perflens::frames::clamp_window(windowSeconds);
+    if (investigation_.value("open").toBool()) runInvestigation();
+}
+
+void FrameTraceModel::toggleInvestigationSeries(const QString& id) {
+    if (id.isEmpty()) return;
+    const auto i = invSeries_.indexOf(id);
+    if (i >= 0) invSeries_.removeAt(i);
+    else invSeries_.push_back(id);
+    if (!invTask_.valid() && investigation_.value("open").toBool()) {
+        auto charts = investigation_.value("charts");
+        (void)charts;
+        runInvestigation();
+    }
+}
+
+void FrameTraceModel::runInvestigation() {
+    if (invCancel_) invCancel_->store(true);
+    auto flag = std::make_shared<std::atomic_bool>(false);
+    invCancel_ = flag;
+    const auto token = ++invToken_;
+    const auto selection = parseKey(selected_);
+    if (!selection) return;
+    const auto source = source_;
+    const auto dbPath = sessions_.recorder()->store().db_path();
+    const bool demo = sessions_.demonstration() && source.isEmpty();
+    const auto window = invWindow_;
+    const auto startRel = invStart_;
+    const auto durationMs = invDuration_;
+    const auto kind = invKind_;
+    const auto visible = invSeries_;
+    const auto originHint = view_.value("originNs").toULongLong();
+    const auto streamKey = selected_;
+    std::vector<perflens::frames::MetricBand> live;
+    std::vector<perflens::core::ProcessRecord> procs;
+    const auto originNs = static_cast<std::int64_t>(originHint);
+    const auto winNs = std::int64_t(window) * std::int64_t(second);
+    const auto eventAbs = originNs + std::int64_t(std::max(0.0, startRel) * second);
+    if (!demo && source.isEmpty() && telemetry_) {
+        for (const char* id : kInvMetrics) {
+            perflens::frames::MetricBand band;
+            band.id = id;
+            band.rate = isRate(id);
+            band.unit = band.rate ? "B/s" : (std::string(id).find("temperature") != std::string::npos ? "°C" :
+                       std::string(id).find("frequency") != std::string::npos ? "MHz" : "%");
+            if (std::string(id).find("pressure") != std::string::npos) band.unit = "%";
+            for (const auto& [t, v] : telemetry_->copyHistory(id))
+                band.points.push_back({t, v});
+            if (!band.points.empty()) live.push_back(std::move(band));
+        }
+        procs = telemetry_->copyProcesses();
+    } else if (!demo && !source.isEmpty()) {
+        const auto t0 = eventAbs - originNs - winNs;
+        const auto t1 = eventAbs - originNs + winNs + std::int64_t(std::max(1.0, durationMs) * 1e6);
+        for (const char* id : kInvMetrics) {
+            auto win = sessions_.recorder()->store().query_series(source.toStdString(), id, t0, t1, 4000, false);
+            perflens::frames::MetricBand band;
+            band.id = id;
+            band.unit = win.unit;
+            band.rate = isRate(id);
+            for (const auto& p : win.points) {
+                if (p.value) band.points.push_back({originNs + p.rel_ns, *p.value});
+            }
+            if (!band.points.empty()) live.push_back(std::move(band));
+        }
+    }
+#ifdef PERFLENS_NATIVE_CAPTURE_ENABLED
+    auto* capture = sessions_.frameCapture();
+#endif
+    if (invTask_.valid()) invTask_.wait();
+    invTask_ = std::async(std::launch::async, [=]() -> QVariantMap {
+        using namespace perflens::frames;
+        if (flag->load()) return {};
+        InvestigationQuery q;
+        q.session_id = source.isEmpty() ? (demo ? "demo" : "live") : source.toStdString();
+        q.stream_id = streamKey.toStdString();
+        q.window_seconds = window;
+        q.origin_ns = static_cast<std::int64_t>(originHint);
+        q.event.kind = FrameEvent::Kind(std::clamp(kind, 0, 9));
+        q.event.start = originHint + std::uint64_t(std::max(0.0, startRel) * second);
+        q.event.end = q.event.start + std::uint64_t(std::max(1.0, durationMs) * 1e6);
+        q.event_id = std::to_string(q.event.start) + ":" + std::to_string(kind);
+        const auto W = std::int64_t(window) * std::int64_t(second);
+        const Bounds range{q.event.start > std::uint64_t(W) ? q.event.start - std::uint64_t(W) : 0,
+                           q.event.end + std::uint64_t(W)};
+        if (demo) {
+            auto ts = second;
+            for (unsigned i = 1; i <= 36'000 && ts < range.to; ++i) {
+                if (flag->load()) return {};
+                const auto base = selection->second == 2 ? 14'000'000ull + (i % 71)*64'000ull : 16'666'667ull;
+                const auto phase = i % 600;
+                ts += base + (phase == 97 ? 24'000'000 : phase >= 400 && phase < 420 ? 30'000'000 : 0);
+                if (i % 3000 == 2000) ts += 1'300'000'000;
+                if (ts < range.from || ts >= range.to || phase == 222) continue;
+                FrameInterval iv;
+                iv.end_ns = ts;
+                iv.interval_ns = base + (phase == 97 ? 24'000'000 : phase >= 400 && phase < 420 ? 30'000'000 : 0);
+                iv.boundary = i % 3000 == 2000;
+                q.frames.push_back(iv);
+            }
+            if (!q.origin_ns) q.origin_ns = std::int64_t(second);
+            attach_demo_metrics(q, demo_scene_for(kind, q.event.start));
+        } else if (source.isEmpty()) {
+#ifdef PERFLENS_NATIVE_CAPTURE_ENABLED
+            if (capture) {
+                auto key = selection;
+                auto data = capture->trace(key);
+                for (const auto& p : data.series.recent) {
+                    if (p.end < range.from || p.end >= range.to) continue;
+                    FrameInterval iv;
+                    iv.end_ns = p.end;
+                    iv.interval_ns = p.interval;
+                    iv.failed = p.failed;
+                    iv.boundary = p.boundary;
+                    q.frames.push_back(iv);
+                }
+            }
+#endif
+            q.metrics = live;
+            const auto process = std::get<0>(selection->first);
+            for (const auto& p : procs) {
+                if (static_cast<std::uint32_t>(p.pid) == process.first && p.starttime == process.second) {
+                    q.process = ProcessMatch{static_cast<std::uint32_t>(p.pid), p.starttime, p.name, true, {}};
+                    break;
+                }
+            }
+            if (!q.process) {
+                q.process = ProcessMatch{process.first, process.second, {}, false,
+                    "PID+starttime sem correspondência no host (namespace/Proton possível)."};
+            }
+        } else {
+            db::SqliteDb sql;
+            std::string error;
+            if (!sql.open(dbPath, SQLITE_OPEN_READONLY, error)) {
+                return {{"open", true}, {"busy", false}, {"error", QString::fromStdString(error)}};
+            }
+            sqlite3_busy_timeout(sql.get(), 150);
+            sqlite3_progress_handler(sql.get(), 2048, [](void* p) {
+                return static_cast<std::atomic_bool*>(p)->load() ? 1 : 0;
+            }, flag.get());
+            const auto& [proc, inst, dev, queue] = selection->first;
+            db::FrameReplayScope scope{proc.first, proc.second, inst, dev, queue};
+            std::int64_t pos{}, lastId = std::numeric_limits<std::int64_t>::max();
+            std::uint64_t prev{};
+            while (!flag->load()) {
+                const auto page = db::SessionStore::read_frames(sql.get(), source.toStdString(), pos, lastId,
+                    std::int64_t(range.from), std::int64_t(range.to), 1024, error, scope);
+                if (!error.empty()) break;
+                for (const auto& row : page) {
+                    pos = row.cursor;
+                    const auto& p = row.observation.call;
+                    FrameInterval iv;
+                    iv.end_ns = p.enter_ns;
+                    if (prev && p.enter_ns > prev) iv.interval_ns = p.enter_ns - prev;
+                    prev = p.enter_ns;
+                    iv.boundary = row.observation.quality & db::FrameObservation::source_gap;
+                    q.frames.push_back(iv);
+                }
+                if (page.size() < 1024) break;
+            }
+            q.metrics = live;
+        }
+        const auto newest = q.frames.empty() ? q.event.end : q.frames.back().end_ns;
+        q.future_complete = newest >= q.event.end + std::uint64_t(window) * second;
+        q.clocks_aligned = true;
+        if (flag->load()) return {};
+        auto packed = packInvestigation(perflens::frames::investigate(q), visible);
+        packed.insert("scene", demo ? QString::fromStdString(demo_scene_for(kind, q.event.start)) : QString());
+        return packed;
+    });
 }

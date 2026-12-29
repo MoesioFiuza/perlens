@@ -21,6 +21,8 @@ public:
     explicit DiagnosticEngine(bool demonstration);
 
     void evaluate(const core::TelemetrySnapshot& snapshot, const temporal::TemporalEngine& engine);
+    void evaluate_frame(const core::TelemetrySnapshot& snapshot, const temporal::TemporalEngine& engine,
+                        const FrameLuaContext& frame);
 
     [[nodiscard]] const std::vector<DiagnosticRecord>& records() const { return records_; }
     [[nodiscard]] const DiagnosticStats& stats() const { return stats_; }
@@ -40,13 +42,14 @@ private:
     struct EvalFrame {
         const core::TelemetrySnapshot* snapshot{nullptr};
         const temporal::TemporalEngine* engine{nullptr};
+        const FrameLuaContext* frame_ctx{nullptr};
     };
 
     void load_rules(bool demonstration);
     void parse_meta(LoadedRule& rule);
     bool run_rule(LoadedRule& rule, const core::TelemetrySnapshot& snapshot,
                   const temporal::TemporalEngine& engine, std::int64_t now_ns,
-                  std::vector<std::string>& seen);
+                  std::vector<std::string>& seen, const FrameLuaContext* frame_ctx = nullptr);
     void close_missing(const std::vector<std::string>& seen, const std::vector<std::string>& ran,
                        std::int64_t now_ns);
     void install_ctx(lua_State* L, EvalFrame* frame);
@@ -60,6 +63,8 @@ private:
     static int l_processes(lua_State* L);
     static int l_storage(lua_State* L);
     static int l_entities(lua_State* L);
+    static int l_frame_event(lua_State* L);
+    static int l_region(lua_State* L);
     static EvalFrame* frame(lua_State* L);
     void upsert(DiagnosticRecord rec, std::int64_t now_ns, int cooldown_seconds);
     static std::string clip(std::string value);

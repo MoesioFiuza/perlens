@@ -277,6 +277,33 @@ return {
 
 } // namespace
 
+constexpr std::string_view kFrameContext = R"LUA(
+return {
+  id = "frame.context", version = 1, name = "Contexto de frame", category = "frame",
+  window_seconds = 5, interval_seconds = 3600, min_observations = 0,
+  required_metrics = {},
+  evaluate = function(ctx)
+    local ev = ctx:frame_event()
+    if not ev then return nil end
+    local gpu = ctx:region("event", "gpu.utilization")
+    local g = gpu and gpu[1]
+    local after = ctx:region("after", "frametime.ms")
+    local rec = after and after[1]
+    return {
+      entity = "frame",
+      title = "Contexto do evento",
+      observation = string.format("Janela %d s. Posterior %s.",
+        ev.window_seconds, ev.posterior_complete and "completo" or "incompleto"),
+      hypothesis = "Associação temporal. Não é causa.",
+      limitations = (not ev.posterior_complete) and "Sem recuperação confirmada."
+        or ((g and g.n or 0) < 3 and "GPU com poucas amostras." or "Correlação não implica causalidade."),
+      investigate = "Comparar antes, durante e depois.",
+      evidence = { "frametime.ms", "gpu.utilization" }
+    }
+  end
+}
+)LUA";
+
 std::vector<std::pair<std::string_view, std::string_view>> builtin_rule_sources(bool demonstration) {
     std::vector<std::pair<std::string_view, std::string_view>> out{
         {"cpu_pressure.lua", kCpuPressure},
@@ -289,6 +316,7 @@ std::vector<std::pair<std::string_view, std::string_view>> builtin_rule_sources(
         {"network_quality.lua", kNetwork},
         {"process_contention.lua", kProcess},
         {"telemetry_health.lua", kHealth},
+        {"frame_context.lua", kFrameContext},
     };
     if (demonstration) {
         out.emplace_back("demo_fault.lua", kDemoFault);

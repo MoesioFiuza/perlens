@@ -71,6 +71,14 @@ inline void frameTraceSmoke(QQuickWindow& window, CommandController& commands, S
         case 5:
             if (view.value("inspect").toMap().isEmpty()) return;
             if (!model.source().isEmpty()) model.exact();
+            {
+                const auto events = view.value("events").toList();
+                if (!events.isEmpty()) {
+                    const auto ev = events.first().toMap();
+                    model.investigate(ev.value("start").toDouble(), ev.value("duration").toDouble(),
+                                      ev.value("kind").toInt(), 5);
+                }
+            }
             next(); return;
         case 6:
             if (!model.source().isEmpty() && !view.value("exact").toBool()) return;

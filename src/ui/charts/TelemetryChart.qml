@@ -14,6 +14,11 @@ Item {
     property bool compact: false
     property bool percentScale: true
     property string unit: ""
+    property real domainStart: 0
+    property real domainEnd: 0
+    property real cursorTime: -1
+    property bool showCursor: false
+    property var markers: []
     readonly property real seriesMin: {
         let m = Number.POSITIVE_INFINITY
         const v = root.values || []
@@ -103,6 +108,12 @@ Item {
                 minimum: 0
                 maximum: 100
                 lineWidth: 1.6
+                domainStart: root.domainStart
+                domainEnd: root.domainEnd
+                cursorTime: root.cursorTime
+                showCursor: root.showCursor
+                markers: root.markers || []
+                cursorColor: Theme.accent
             }
         }
 

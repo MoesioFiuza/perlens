@@ -34,6 +34,8 @@ FocusScope {
     property int windowSeconds: 5
     property real cursor: -1
     property var pickedEvent: ({})
+    readonly property var investigation: frameTrace.investigation || ({})
+    readonly property bool investigating: investigation.open === true
     palette.button: Theme.surface
     palette.buttonText: Theme.text
     palette.base: Theme.surface
@@ -111,6 +113,19 @@ FocusScope {
         frameTrace.navigate(Math.max(view.oldest, row.start - 0.75),
                             Math.min(view.latest + 0.000001, row.start + 0.75 + (row.duration || 0) / 1000))
     }
+    function supportLabel(s) {
+        return ({consistent: qsTr("Evidências consistentes"), partial: qsTr("Evidências parciais"),
+                 insufficient: qsTr("Evidências insuficientes"),
+                 contradictory: qsTr("Evidências contraditórias")})[s] || "—"
+    }
+    function chartTitle(id) {
+        return ({"frametime.ms": qsTr("Frametime"), "gpu.utilization": qsTr("GPU"),
+                 "cpu.utilization": qsTr("CPU"), "cpu.frequency": qsTr("Frequência"),
+                 "memory.used_ratio": qsTr("RAM"), "vram.used_ratio": qsTr("VRAM"),
+                 "storage.read_bytes_per_s": qsTr("Armazenamento"),
+                 "cpu.pressure.some.avg10": qsTr("PSI CPU"),
+                 "gpu.temperature": qsTr("Temperatura")})[id] || id
+    }
     onWindowVisibleChanged: frameTrace.setActive(windowVisible)
     Component.onCompleted: {
         frameTrace.setActive(windowVisible)
@@ -174,6 +189,17 @@ FocusScope {
             }
             GeometricButton {
                 compact: true
+                text: qsTr("Investigar")
+                enabled: root.pickedEvent.start !== undefined && root.analyzing
+                checked: root.investigating
+                onActivated: {
+                    if (root.investigating) frameTrace.closeInvestigation()
+                    else frameTrace.investigate(root.pickedEvent.start, root.pickedEvent.duration || 1,
+                                                root.pickedEvent.kind || 0, 5)
+                }
+            }
+            GeometricButton {
+                compact: true
                 text: qsTr("Configuração")
                 checked: root.config
                 onActivated: root.config = !root.config
@@ -185,6 +211,15 @@ FocusScope {
             visible: root.config
             Layout.fillWidth: true
             spacing: Theme.space8
+            GeometricButton {
+                compact: true
+                text: settings.graphicProfile ? qsTr("Perfil gráfico ativo") : qsTr("Perfil gráfico")
+                checked: settings.graphicProfile
+                onActivated: settings.graphicProfile = !settings.graphicProfile
+                ToolTip.visible: graphicHover.hovered
+                ToolTip.text: qsTr("Coleta a 250 ms. Não altera clocks nem o driver.")
+                HoverHandler { id: graphicHover }
+            }
             Mono {
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
@@ -607,6 +642,85 @@ FocusScope {
                     anchors.centerIn: parent
                     visible: !root.hasRange
                     text: qsTr("Sem observações no intervalo")
+                }
+            }
+
+            ColumnLayout {
+                visible: root.investigating
+                Layout.fillWidth: true
+                spacing: Theme.space8
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Theme.space8
+                    Mono { text: investigation.busy ? qsTr("Investigando") : qsTr("Investigação") }
+                    Repeater {
+                        model: [1, 3, 5, 10]
+                        GeometricButton {
+                            required property int modelData
+                            compact: true
+                            text: qsTr("%1 s").arg(modelData)
+                            checked: investigation.window === modelData
+                            onActivated: frameTrace.setInvestigationWindow(modelData)
+                        }
+                    }
+                    Item { Layout.fillWidth: true }
+                    GeometricButton { compact: true; text: qsTr("Fechar"); onActivated: frameTrace.closeInvestigation() }
+                }
+                Mono {
+                    visible: investigation.preliminary === true
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    text: qsTr("Contexto posterior incompleto")
+                }
+                Mono {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    text: qsTr("Antes mediana %1 ms  ·  evento %2  ·  depois %3%4")
+                        .arg(root.value((investigation.before || {}).median, 2))
+                        .arg(root.value((investigation.event || {}).median, 2))
+                        .arg(root.value((investigation.after || {}).median, 2))
+                        .arg(investigation.posteriorComplete ? "" : qsTr("  ·  preliminar"))
+                }
+                Repeater {
+                    model: investigation.charts || []
+                    TelemetryChart {
+                        required property var modelData
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 96
+                        title: root.chartTitle(modelData.id)
+                        values: modelData.values || []
+                        times: modelData.times || []
+                        available: (modelData.values || []).length > 1
+                        percentScale: modelData.unit === "%"
+                        unit: modelData.unit || ""
+                        compact: true
+                        domainStart: investigation.domainStart || 0
+                        domainEnd: investigation.domainEnd || 0
+                        cursorTime: Number(investigation.origin || 0) + (root.pickedEvent.start || 0) * 1e9
+                        showCursor: true
+                        markers: [Number(investigation.origin || 0) + (root.pickedEvent.start || 0) * 1e9]
+                        emptyReason: modelData.limitation || qsTr("Sem série")
+                    }
+                }
+                Repeater {
+                    model: investigation.hypotheses || []
+                    ColumnLayout {
+                        required property var modelData
+                        Layout.fillWidth: true
+                        spacing: 2
+                        Mono { text: modelData.title + "  ·  " + root.supportLabel(modelData.support) }
+                        Mono {
+                            Layout.fillWidth: true
+                            wrapMode: Text.Wrap
+                            text: modelData.observation + "  ·  " + modelData.interpretation
+                        }
+                    }
+                }
+                Mono {
+                    visible: !!(investigation.limitations || []).length
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    text: (investigation.limitations || []).slice(0, 4).join("  ·  ")
                 }
             }
 

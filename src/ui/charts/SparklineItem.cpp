@@ -113,6 +113,24 @@ void SparklineItem::setCursorTime(qreal value) {
     update();
 }
 
+void SparklineItem::setDomainStart(qreal value) {
+    if (qFuzzyCompare(domain_start_, value)) {
+        return;
+    }
+    domain_start_ = value;
+    emit appearanceChanged();
+    update();
+}
+
+void SparklineItem::setDomainEnd(qreal value) {
+    if (qFuzzyCompare(domain_end_, value)) {
+        return;
+    }
+    domain_end_ = value;
+    emit appearanceChanged();
+    update();
+}
+
 void SparklineItem::setShowCursor(bool value) {
     if (show_cursor_ == value) {
         return;
@@ -242,8 +260,9 @@ QSGNode* SparklineItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*) 
 
     const bool timed = timestamps_.size() == values_.size() && timestamps_.size() >= 2
         && timestamps_.last() > timestamps_.first();
-    const qreal t0 = timed ? timestamps_.first() : 0;
-    const qreal span_t = timed ? (timestamps_.last() - timestamps_.first()) : 1;
+    const bool domain = domain_end_ > domain_start_;
+    const qreal t0 = domain ? domain_start_ : (timed ? timestamps_.first() : 0);
+    const qreal span_t = domain ? (domain_end_ - domain_start_) : (timed ? (timestamps_.last() - timestamps_.first()) : 1);
     const qreal span = std::max(1e-6, maxv - minv);
 
     const auto x_at = [&](int i, int count) {
@@ -298,7 +317,8 @@ QSGNode* SparklineItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*) 
             const qreal x = ((marker - t0) / span_t) * w;
             root->appendChildNode(makeLineNode(QVector<QPointF>{{x, 0}, {x, h}}, cursor_color_, 1.0));
         }
-        if (show_cursor_ && cursor_time_ >= t0 && cursor_time_ <= timestamps_.last()) {
+        const qreal t1 = t0 + span_t;
+        if (show_cursor_ && cursor_time_ >= t0 && cursor_time_ <= t1) {
             const qreal x = ((cursor_time_ - t0) / span_t) * w;
             root->appendChildNode(makeLineNode(QVector<QPointF>{{x, 0}, {x, h}}, cursor_color_, 1.2));
         }

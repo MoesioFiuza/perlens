@@ -14,6 +14,8 @@ class SparklineItem : public QQuickItem {
     Q_PROPERTY(QVariantList timestamps READ timestamps WRITE setTimestamps NOTIFY timestampsChanged)
     Q_PROPERTY(QVariantList markers READ markers WRITE setMarkers NOTIFY appearanceChanged)
     Q_PROPERTY(qreal cursorTime READ cursorTime WRITE setCursorTime NOTIFY appearanceChanged)
+    Q_PROPERTY(qreal domainStart READ domainStart WRITE setDomainStart NOTIFY appearanceChanged)
+    Q_PROPERTY(qreal domainEnd READ domainEnd WRITE setDomainEnd NOTIFY appearanceChanged)
     Q_PROPERTY(bool showCursor READ showCursor WRITE setShowCursor NOTIFY appearanceChanged)
     Q_PROPERTY(qreal gapNs READ gapNs WRITE setGapNs NOTIFY appearanceChanged)
     Q_PROPERTY(QColor cursorColor READ cursorColor WRITE setCursorColor NOTIFY appearanceChanged)
@@ -43,6 +45,10 @@ public:
 
     [[nodiscard]] qreal cursorTime() const { return cursor_time_; }
     void setCursorTime(qreal value);
+    [[nodiscard]] qreal domainStart() const { return domain_start_; }
+    void setDomainStart(qreal value);
+    [[nodiscard]] qreal domainEnd() const { return domain_end_; }
+    void setDomainEnd(qreal value);
 
     [[nodiscard]] bool showCursor() const { return show_cursor_; }
     void setShowCursor(bool value);
@@ -93,6 +99,8 @@ private:
     QVector<qreal> timestamps_;
     QVector<qreal> markers_;
     qreal cursor_time_{-1.0};
+    qreal domain_start_{0};
+    qreal domain_end_{0};
     qreal gap_ns_{2.5e9};
     bool show_cursor_{false};
     QColor cursor_color_{QColor(0xC9, 0x24, 0x2E)};

@@ -76,4 +76,21 @@ struct DiagnosticStats {
     std::vector<RuleTiming> rules;
 };
 
+struct FrameRegionLua {
+    std::string metric;
+    std::size_t n{0};
+    double median{0};
+    double mean{0};
+    bool complete{true};
+};
+
+struct FrameLuaContext {
+    std::string kind;
+    int window_seconds{5};
+    bool posterior_complete{true};
+    std::vector<FrameRegionLua> before;
+    std::vector<FrameRegionLua> during;
+    std::vector<FrameRegionLua> after;
+};
+
 } // namespace perflens::diagnostics

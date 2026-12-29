@@ -75,6 +75,8 @@ public:
     void setBackgroundCollection(bool enabled);
     void setSessions(SessionController* sessions);
     Q_INVOKABLE void setVisiblePanel(int panel);
+    [[nodiscard]] std::vector<std::pair<std::int64_t, double>> copyHistory(const std::string& id) const;
+    [[nodiscard]] std::vector<perflens::core::ProcessRecord> copyProcesses() const;
 
     [[nodiscard]] bool demonstration() const { return demonstration_; }
     [[nodiscard]] QString collectionState() const { return collection_state_; }
@@ -193,6 +195,7 @@ private:
 
     SessionController* sessions_{nullptr};
     perflens::platform::linuxos::SystemIdentity identity_raw_{};
+    std::vector<perflens::core::ProcessRecord> last_processes_{};
 
     void applySchedulerPause();
 

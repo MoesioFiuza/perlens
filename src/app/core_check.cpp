@@ -2,6 +2,7 @@
 #include "collectors/linux/LinuxTelemetryProvider.hpp"
 #include "core/Version.hpp"
 #include "core/temporal/TemporalEngine.hpp"
+#include "frames/Investigate.hpp"
 #include "diagnostics/DiagnosticEngine.hpp"
 #include "platform/linux/SystemIdentity.hpp"
 #include "sessions/Comparison.hpp"
@@ -116,6 +117,17 @@ int main() {
                       << " temp=" << (disk.temperature_available ? disk.temperature_c : -1)
                       << " queue=" << disk.queue_depth << " busy%=" << disk.busy_ratio << "\n";
         }
+    }
+
+    {
+        const auto gpu = perflens::frames::investigate(perflens::frames::demo_bundle("gpu").query);
+        std::cout << "  frame_correlation gpu_support=";
+        for (const auto& h : gpu.hypotheses) {
+            if (h.id == "gpu.limit") {
+                std::cout << perflens::frames::to_string(h.support);
+            }
+        }
+        std::cout << "\n";
     }
 
     perflens::collectors::DemoProvider demo;
