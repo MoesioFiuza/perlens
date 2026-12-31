@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <ctime>
 #include <fstream>
@@ -16,6 +17,7 @@
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <utility>
 
 namespace perflens::sessions {
 namespace {
@@ -67,6 +69,7 @@ Recorder::Recorder(bool demonstration)
 Recorder::~Recorder() { close(); }
 
 bool Recorder::open(std::string& error) {
+    std::lock_guard lifecycle(lifecycle_mutex_);
     const auto paths = demonstration_ ? demo_paths() : live_paths();
     // Migrar um banco existente exige pedido explícito (perflens --migrate-sessions).
     const char* consent = std::getenv("PERFLENS_MIGRATE_SESSIONS");
@@ -94,12 +97,16 @@ bool Recorder::open(std::string& error) {
 }
 
 void Recorder::close() {
+    std::lock_guard lifecycle(lifecycle_mutex_);
     const auto current_state = state();
     if (current_state == RecorderState::Recording || current_state == RecorderState::Paused) {
         stop();
     }
     if (writer_.joinable()) {
-        writer_.request_stop();
+        {
+            std::lock_guard lock(mutex_);
+            writer_.request_stop();
+        }
         cv_.notify_all();
         writer_.join();
     }
@@ -110,15 +117,20 @@ bool Recorder::start(std::string name, std::string description, WorkloadMeta wor
                      const core::TelemetrySnapshot& snapshot,
                      const platform::linuxos::SystemIdentity& identity, std::string_view qt_version,
                      std::string_view lua_manifest, int interval_ms, std::string& error) {
-    std::lock_guard lock(mutex_);
+    // Serializa apenas o ciclo de vida. A coleta e as consultas de estado não
+    // precisam esperar pelo fingerprint nem pela transação de abertura.
+    std::lock_guard lifecycle(lifecycle_mutex_);
     if (!store_.exclusive()) {
         error = "sem escritor exclusivo";
         return false;
     }
-    if (state_ == RecorderState::Recording || state_ == RecorderState::Paused
-        || state_ == RecorderState::Finalizing || !samples_.empty()) {
-        error = "já existe uma gravação ativa nesta instância";
-        return false;
+    {
+        std::lock_guard lock(mutex_);
+        if (state_ == RecorderState::Recording || state_ == RecorderState::Paused
+            || state_ == RecorderState::Finalizing || !samples_.empty() || !controls_.empty()) {
+            error = "já existe uma gravação ativa nesta instância";
+            return false;
+        }
     }
     SessionSummary row;
     row.id = make_id();
@@ -137,23 +149,30 @@ bool Recorder::start(std::string name, std::string description, WorkloadMeta wor
         return false;
     }
     {
-        current_ = row;
+        std::lock_guard lock(mutex_);
+        current_ = std::move(row);
         origin_ns_ = mono_ns(snapshot.monotonic_ts);
+        ++recording_generation_;
+        last_rel_ns_ = 0;
+        pending_dropped_ = 0;
         state_ = RecorderState::Recording;
         last_diag_life_.clear();
         last_diag_updated_.clear();
-        last_event_end_.clear();
+        last_events_.clear();
         stats_.dropped = 0;
         stats_.coverage_loss = false;
         stats_.persisted = 0;
         stats_.frames_persisted = stats_.frames_dropped = 0;
         frame_epoch_ = 1;
         frame_floor_ns_ = frames::monotonic_ns();
-        frame_accepting_ = true;
+        accepting_ = true;
+        stopping_ = false;
         announced_producers_.clear();
         identified_producers_.clear();
         stats_.useful_bytes = 0;
         rec_origin_ = std::chrono::steady_clock::now();
+        segment_start_ns_ = mono_ns(rec_origin_);
+        last_telemetry_ns_ = 0;
         pause_accum_ns_ = 0;
         frozen_elapsed_ns_ = 0;
     }
@@ -161,44 +180,46 @@ bool Recorder::start(std::string name, std::string description, WorkloadMeta wor
 }
 
 void Recorder::pause() {
-    enqueue(Control{Control::Pause, {}}, false);
+    enqueue_control(Control{Control::Pause, {}});
 }
 
 void Recorder::resume() {
-    enqueue(Control{Control::Resume, {}}, false);
+    enqueue_control(Control{Control::Resume, {}});
 }
 
 void Recorder::stop() {
-    enqueue(Control{Control::Stop, {}}, false);
+    enqueue_control(Control{Control::Stop, {}});
 }
 
 void Recorder::add_marker(PersistMarker marker) {
-    enqueue(Control{Control::Marker, std::move(marker)}, false);
+    enqueue_control(Control{Control::Marker, std::move(marker)});
 }
 
-void Recorder::enqueue(Item item, bool droppable) {
+void Recorder::enqueue_control(Control control) {
     std::lock_guard lock(mutex_);
-    std::uint64_t bytes = 64;
-    if (const auto* snap = std::get_if<PersistSnapshot>(&item)) {
-        bytes = persist_bytes(*snap);
+    if (stopping_ || (state_ != RecorderState::Recording && state_ != RecorderState::Paused)) return;
+    if (control.kind == Control::Stop) stopping_ = true;
+    if (control.kind == Control::Pause || stopping_) accepting_ = false;
+    controls_.push_back(std::move(control));
+    update_queue_locked();
+}
+
+bool Recorder::enqueue_locked(PersistSnapshot&& snapshot, std::uint64_t bytes) {
+    last_rel_ns_ = std::max(last_rel_ns_, snapshot.rel_ns);
+    if (samples_.size() >= kQueueLimit || bytes > kQueueMemoryBytes - queue_bytes_) {
+        ++stats_.dropped;
+        stats_.coverage_loss = true;
+        ++pending_dropped_;
+        return false;
     }
-    if (droppable) {
-        if (state_ != RecorderState::Recording) return;
-        if (static_cast<int>(samples_.size()) >= kQueueLimit || queue_bytes_ + bytes > kQueueMemoryBytes) {
-            ++stats_.dropped;
-            stats_.coverage_loss = true;
-            pending_dropped_ += 1;
-            return;
-        }
-        queue_bytes_ += bytes;
-        samples_.push_back(std::move(item));
-    } else if (auto* c = std::get_if<Control>(&item)) {
-        if (c->kind == Control::Pause || c->kind == Control::Stop) frame_accepting_ = false;
-        controls_.push_back(*c);
-    } else {
-        queue_bytes_ += bytes;
-        samples_.push_back(std::move(item));
-    }
+    snapshot.enqueued_ns = mono_ns(std::chrono::steady_clock::now());
+    samples_.push_back({std::move(snapshot), bytes});
+    queue_bytes_ += bytes;
+    update_queue_locked();
+    return true;
+}
+
+void Recorder::update_queue_locked() {
     stats_.queue_depth = static_cast<int>(samples_.size() + controls_.size());
     stats_.queue_peak = std::max(stats_.queue_peak, stats_.queue_depth);
     stats_.queue_bytes = queue_bytes_;
@@ -209,12 +230,11 @@ void Recorder::enqueue(Item item, bool droppable) {
 bool Recorder::ingest_frames(std::vector<FrameObservation> observations, std::vector<ProducerRecord> producers) {
     if (observations.empty() || observations.size() > 256) return false;
     std::lock_guard lock(mutex_);
-    if (!frame_accepting_ || state_ != RecorderState::Recording) return false;
+    if (!accepting_ || state_ != RecorderState::Recording) return false;
     std::erase_if(observations, [&](const auto& f) { return f.call.enter_ns < frame_floor_ns_; });
     if (observations.empty()) return false;
     PersistSnapshot batch;
     batch.frame_only = true;
-    batch.enqueued_ns = mono_ns(std::chrono::steady_clock::now());
     for (auto& f : observations) {
         f.recording_epoch = frame_epoch_;
         batch.rel_ns = std::max(batch.rel_ns, static_cast<std::int64_t>(f.call.enter_ns) - origin_ns_);
@@ -231,6 +251,7 @@ bool Recorder::ingest_frames(std::vector<FrameObservation> observations, std::ve
     const auto bytes = persist_bytes(batch);
     if (samples_.size() >= kQueueLimit || bytes > kQueueMemoryBytes - queue_bytes_) {
         stats_.frames_dropped += batch.frames.size();
+        stats_.coverage_loss = true;
         ++frame_epoch_;
         return false;
     }
@@ -239,53 +260,61 @@ bool Recorder::ingest_frames(std::vector<FrameObservation> observations, std::ve
         announced_producers_.insert(key);
         if (!p.declared_app.empty()) identified_producers_.insert(key);
     }
-    queue_bytes_ += bytes;
-    samples_.emplace_back(std::move(batch));
-    stats_.queue_depth = static_cast<int>(samples_.size() + controls_.size());
-    stats_.queue_peak = std::max(stats_.queue_peak, stats_.queue_depth);
-    stats_.queue_bytes = queue_bytes_;
-    stats_.queue_bytes_peak = std::max(stats_.queue_bytes_peak, queue_bytes_);
-    cv_.notify_one();
-    return true;
+    return enqueue_locked(std::move(batch), bytes);
 }
 
 PersistSnapshot Recorder::compact(const core::TelemetrySnapshot& snapshot,
                                   const std::vector<diagnostics::DiagnosticRecord>& diagnostics,
-                                  const std::vector<temporal::TemporalEvent>& events) {
+                                  const std::vector<temporal::TemporalEvent>& events,
+                                  std::int64_t origin_ns) {
     PersistSnapshot out;
-    const auto rel = mono_ns(snapshot.monotonic_ts) - origin_ns_;
-    out.rel_ns = rel < 0 ? 0 : rel;
+    const auto batch_ns = mono_ns(snapshot.monotonic_ts);
+    out.rel_ns = batch_ns - origin_ns;
     out.wall_unix = std::chrono::duration_cast<std::chrono::seconds>(snapshot.wall_ts.time_since_epoch()).count();
-    out.stats = snapshot.stats;
+    // Só estes campos são persistidos; não copiar os vetores de threads e coletores.
+    out.stats.total_duration_ms = snapshot.stats.total_duration_ms;
+    out.stats.engine_duration_ms = snapshot.stats.engine_duration_ms;
+    out.stats.lua_duration_ms = snapshot.stats.lua_duration_ms;
+    out.stats.dropped_snapshots = snapshot.stats.dropped_snapshots;
     out.samples.reserve(snapshot.samples.size());
     for (const auto& [id, sample] : snapshot.samples) {
-        if (sample.freshness == core::ObservationFreshness::Reused) {
+        const auto at_ns = mono_ns(sample.monotonic_ts);
+        if (sample.freshness == core::ObservationFreshness::Reused || at_ns <= 0
+            || at_ns < origin_ns || at_ns > batch_ns) {
             continue;
         }
         PersistSample s;
         s.metric_id = id;
         s.entity = sample.entity;
         s.unit = sample.unit;
-        s.rel_ns = out.rel_ns;
+        s.rel_ns = at_ns - origin_ns;
         s.status = std::string(core::to_string(sample.status));
         s.freshness = std::string(core::to_string(sample.freshness));
         s.reason = sample.unavailable_reason;
-        if (sample.ingestible()) {
+        if (sample.ingestible() && std::isfinite(sample.value)) {
             s.value = sample.value;
+        } else if (sample.ingestible()) {
+            s.status = core::to_string(core::MetricStatus::Error);
+            if (s.reason.empty()) s.reason = "valor não finito";
         }
         out.samples.push_back(std::move(s));
     }
     for (const auto& ev : events) {
+        if (!std::isfinite(ev.observed)) continue;
         PersistEvent e;
         e.event_id = ev.id;
         e.type = temporal::to_string(ev.type);
         e.metric = ev.metric;
         e.entity = ev.entity;
-        e.start_ns = ev.start_ns - origin_ns_;
-        e.end_ns = ev.end_ns - origin_ns_;
+        e.start_ns = ev.start_ns - origin_ns;
+        e.end_ns = ev.end_ns - origin_ns;
         e.active = ev.active;
         e.observed = ev.observed;
         e.evidence = ev.evidence;
+        if (ev.insufficient) {
+            if (!e.evidence.empty()) e.evidence += "; ";
+            e.evidence += "insufficient=true";
+        }
         out.events.push_back(std::move(e));
     }
     for (const auto& rec : diagnostics) {
@@ -300,8 +329,8 @@ PersistSnapshot Recorder::compact(const core::TelemetrySnapshot& snapshot,
         d.limitations = rec.limitations;
         d.investigate = rec.investigate;
         d.life = diagnostics::to_string(rec.life);
-        d.start_ns = rec.start_ns - origin_ns_;
-        d.updated_ns = rec.updated_ns - origin_ns_;
+        d.start_ns = rec.start_ns - origin_ns;
+        d.updated_ns = rec.updated_ns - origin_ns;
         d.window_seconds = rec.window_seconds;
         d.evidence = rec.evidence;
         out.diagnostics.push_back(std::move(d));
@@ -312,70 +341,66 @@ PersistSnapshot Recorder::compact(const core::TelemetrySnapshot& snapshot,
 void Recorder::ingest(const core::TelemetrySnapshot& snapshot,
                       const std::vector<diagnostics::DiagnosticRecord>& diagnostics,
                       const std::vector<temporal::TemporalEvent>& events) {
-    RecorderState st;
+    std::int64_t origin, segment_start;
+    std::uint64_t generation;
     {
         std::lock_guard lock(mutex_);
-        st = state_;
+        if (!accepting_ || state_ != RecorderState::Recording) return;
+        origin = origin_ns_;
+        segment_start = segment_start_ns_;
+        generation = recording_generation_;
     }
-    if (st != RecorderState::Recording) {
-        return;
-    }
-    auto packed = compact(snapshot, diagnostics, events);
-    {
-        std::lock_guard lock(mutex_);
-        last_rel_ns_ = packed.rel_ns;
-        filter_redundant(packed);
-        packed.enqueued_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                 std::chrono::steady_clock::now().time_since_epoch())
-                                 .count();
-    }
-    enqueue(std::move(packed), true);
+    if (mono_ns(snapshot.monotonic_ts) < origin) return;
+    auto packed = compact(snapshot, diagnostics, events, origin);
+    const auto at = mono_ns(snapshot.monotonic_ts);
+    const bool in_segment = at >= segment_start && std::ranges::any_of(packed.samples, [&](const auto& sample) {
+        return sample.rel_ns >= segment_start - origin;
+    });
+    const auto bytes = persist_bytes(packed);
+    std::lock_guard lock(mutex_);
+    if (!accepting_ || state_ != RecorderState::Recording || generation != recording_generation_) return;
+    if (enqueue_locked(std::move(packed), bytes) && in_segment) last_telemetry_ns_ = at;
 }
 
-void Recorder::ingest_derived(std::vector<PersistSample> samples) {
-    if (samples.empty()) {
-        return;
-    }
-    RecorderState st;
-    std::int64_t rel = 0;
-    {
-        std::lock_guard lock(mutex_);
-        st = state_;
-        rel = last_rel_ns_;
-    }
-    if (st != RecorderState::Recording) {
-        return;
-    }
+std::optional<Recorder::RecordingPoint> Recorder::recording_point(std::string_view origin, std::int64_t at) const {
+    std::lock_guard lock(mutex_);
+    // Only an admitted collection tick can authorize a job, never a frame or a previous derivative.
+    if (!accepting_ || state_ != RecorderState::Recording || current_.origin != origin
+        || at < segment_start_ns_ || at != last_telemetry_ns_ || at <= 0) return std::nullopt;
+    return RecordingPoint{current_.origin, current_.id, recording_generation_, at};
+}
+
+void Recorder::ingest_derived(const RecordingPoint& point, std::vector<DerivedSample> samples) {
+    if (samples.empty() || point.session.empty() || point.origin != (demonstration_ ? "demo" : "live")) return;
     PersistSnapshot snap;
-    snap.rel_ns = rel;
-    snap.wall_unix = std::chrono::duration_cast<std::chrono::seconds>(
-                         std::chrono::system_clock::now().time_since_epoch())
-                         .count();
-    for (auto& s : samples) {
-        if (s.rel_ns <= 0) {
-            s.rel_ns = rel;
-        }
+    snap.samples.reserve(samples.size());
+    const auto now = mono_ns(std::chrono::steady_clock::now());
+    std::lock_guard lock(mutex_);
+    if (!accepting_ || state_ != RecorderState::Recording || current_.origin != point.origin
+        || current_.id != point.session || recording_generation_ != point.generation
+        || point.at_ns < segment_start_ns_ || point.at_ns > last_telemetry_ns_) return;
+    for (auto& [at, sample] : samples) {
+        if (at != point.at_ns || at < origin_ns_ || at > now || !sample.metric_id.starts_with("custom.")
+            || sample.status != "available" || sample.freshness != "fresh"
+            || !sample.value || !std::isfinite(*sample.value)) continue;
+        sample.rel_ns = at - origin_ns_;
+        snap.rel_ns = std::max(snap.rel_ns, sample.rel_ns);
+        snap.samples.push_back(std::move(sample));
     }
-    snap.samples = std::move(samples);
-    enqueue(std::move(snap), true);
+    if (snap.samples.empty()) return;
+    const auto bytes = persist_bytes(snap);
+    enqueue_locked(std::move(snap), bytes);
 }
 
 void Recorder::filter_redundant(PersistSnapshot& packed) {
-    std::vector<PersistEvent> events;
-    events.reserve(packed.events.size());
-    for (auto& e : packed.events) {
-        const auto it = last_event_end_.find(e.event_id);
-        const auto sig = e.end_ns ^ (e.active ? 1 : 0) ^ (static_cast<std::int64_t>(e.observed * 1000.0) << 1);
-        if (it == last_event_end_.end() || it->second != sig) {
-            last_event_end_[e.event_id] = sig;
-            events.push_back(std::move(e));
-        }
-    }
-    packed.events = std::move(events);
-
-    std::vector<PersistDiagnostic> diags;
-    diags.reserve(packed.diagnostics.size());
-    for (auto& d : packed.diagnostics) {
+    std::erase_if(packed.events, [&](const auto& e) {
+        const auto it = last_events_.find(e.event_id);
+        const auto sig = std::tie(e.end_ns, e.active, e.observed, e.evidence);
+        if (it != last_events_.end() && it->second == sig) return true;
+        last_events_[e.event_id] = sig;
+        return false;
+    });
+    std::erase_if(packed.diagnostics, [&](const auto& d) {
         const auto key = d.rule_id + '\n' + d.entity;
         const auto life_it = last_diag_life_.find(key);
         const auto upd_it = last_diag_updated_.find(key);
@@ -383,10 +408,10 @@ void Recorder::filter_redundant(PersistSnapshot& packed) {
             || upd_it->second != d.updated_ns) {
             last_diag_life_[key] = d.life;
             last_diag_updated_[key] = d.updated_ns;
-            diags.push_back(std::move(d));
+            return false;
         }
-    }
-    packed.diagnostics = std::move(diags);
+        return true;
+    });
 }
 
 void Recorder::check_budgets() {
@@ -418,11 +443,12 @@ void Recorder::check_budgets() {
         return;
     }
     std::lock_guard lock(mutex_);
-    if (state_ == RecorderState::Recording || state_ == RecorderState::Paused) {
+    if (!stopping_ && (state_ == RecorderState::Recording || state_ == RecorderState::Paused)) {
         stats_.last_error = reason;
-        frame_accepting_ = false;
+        stopping_ = true;
+        accepting_ = false;
         controls_.push_back(Control{Control::Stop, {}, reason});
-        cv_.notify_one();
+        update_queue_locked();
     }
 }
 
@@ -469,12 +495,16 @@ void Recorder::sample_writer_costs(PersistenceStats& st) {
     if (rate_t_.time_since_epoch().count() != 0) {
         const auto dt = std::chrono::duration<double>(now - rate_t_).count();
         if (dt > 0.2) {
-            st.persist_per_s = static_cast<double>(st.persisted - last_persisted_) / dt;
-            st.useful_bytes_per_s = static_cast<double>(st.useful_bytes - last_useful_) / dt;
-            st.io_write_bytes_per_s = static_cast<double>(write_bytes - last_io_write_) / dt;
-            st.txn_per_s = static_cast<double>(st.txns - last_txns_) / dt;
-            const auto du = st.useful_bytes - last_useful_;
-            const auto dw = write_bytes - last_io_write_;
+            // Os contadores da sessão reiniciam, mas o escritor continua vivo.
+            const auto delta = [](auto current, auto previous) {
+                return current >= previous ? current - previous : current;
+            };
+            const auto du = delta(st.useful_bytes, last_useful_);
+            const auto dw = delta(write_bytes, last_io_write_);
+            st.persist_per_s = static_cast<double>(delta(st.persisted, last_persisted_)) / dt;
+            st.useful_bytes_per_s = static_cast<double>(du) / dt;
+            st.io_write_bytes_per_s = static_cast<double>(dw) / dt;
+            st.txn_per_s = static_cast<double>(delta(st.txns, last_txns_)) / dt;
             st.write_amp = du > 0 ? static_cast<double>(dw) / static_cast<double>(du) : 0.0;
         }
     }
@@ -490,15 +520,8 @@ void Recorder::sample_writer_costs(PersistenceStats& st) {
     }
 }
 
-void Recorder::drain_snapshots(std::deque<Item>& snaps, std::string& error) {
-    std::vector<PersistSnapshot> batch;
-    batch.reserve(snaps.size());
-    for (auto& item : snaps) {
-        if (auto* snap = std::get_if<PersistSnapshot>(&item)) {
-            batch.push_back(std::move(*snap));
-        }
-    }
-    snaps.clear();
+bool Recorder::drain_snapshots(std::vector<PersistSnapshot>& batch, std::string& error) {
+    if (batch.empty()) return true;
     std::string id;
     std::int64_t origin = 0;
     PersistenceStats written;
@@ -506,25 +529,33 @@ void Recorder::drain_snapshots(std::deque<Item>& snaps, std::string& error) {
         std::lock_guard lock(mutex_);
         id = current_.id;
         origin = origin_ns_;
-        if (state_ == RecorderState::Failed) {
-            for (const auto& snap : batch) stats_.frames_dropped += snap.frames.size();
-            return;
-        }
         written = stats_;
     }
-    if (id.empty() || batch.empty()) {
-        return;
-    }
+    // Apenas o escritor avança a deduplicação, depois da admissão na fila.
+    for (auto& snap : batch) filter_redundant(snap);
     if (!store_.write_snapshots(id, batch, origin, written, error)) {
+        std::deque<QueuedSnapshot> discarded;
         std::lock_guard lock(mutex_);
         stats_.last_error = error;
-        for (const auto& snap : batch) stats_.frames_dropped += snap.frames.size();
-        frame_accepting_ = false;
-        state_ = RecorderState::Failed;
-        current_.state = to_string(state_);
-        std::string state_error;
-        (void)store_.update_state(id, RecorderState::Failed, static_cast<std::int64_t>(std::time(nullptr)),
-                                  current_.last_sample_ns, error, state_error);
+        accepting_ = false;
+        stopping_ = true;
+        frozen_elapsed_ns_ = recording_elapsed_ns_unlocked();
+        state_ = RecorderState::Finalizing;
+        discarded.swap(samples_);
+        controls_.clear();
+        queue_bytes_ = 0;
+        update_queue_locked();
+        const auto lost = [&](const PersistSnapshot& snap) {
+            stats_.frames_dropped += snap.frames.size();
+            if (!snap.frame_only) {
+                ++stats_.dropped;
+                ++pending_dropped_;
+            }
+            stats_.coverage_loss = true;
+        };
+        for (const auto& snap : batch) lost(snap);
+        for (const auto& item : discarded) lost(item.snapshot);
+        return false;
     } else {
         std::lock_guard lock(mutex_);
         stats_.persisted = written.persisted;
@@ -539,6 +570,7 @@ void Recorder::drain_snapshots(std::deque<Item>& snaps, std::string& error) {
         stats_.frame_ingest_to_commit_ms = written.frame_ingest_to_commit_ms;
         for (const auto& snap : batch) current_.last_sample_ns = std::max(current_.last_sample_ns, snap.rel_ns);
     }
+    return true;
 }
 
 void Recorder::writer_loop(std::stop_token stop) {
@@ -552,7 +584,7 @@ void Recorder::writer_loop(std::stop_token stop) {
 
     for (;;) {
         std::deque<Control> ctrls;
-        std::deque<Item> snaps;
+        std::vector<PersistSnapshot> snaps;
         {
             std::unique_lock lock(mutex_);
             auto batch_ready = [&] {
@@ -568,29 +600,13 @@ void Recorder::writer_loop(std::stop_token stop) {
                 if (queue_bytes_ >= kPersistMaxBytes) {
                     return true;
                 }
-                if (const auto* snap = std::get_if<PersistSnapshot>(&samples_.front())) {
-                    if (snap->enqueued_ns > 0) {
-                        const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                std::chrono::steady_clock::now().time_since_epoch())
-                                                .count();
-                        return now_ns - snap->enqueued_ns >= persist_delay_ns_;
-                    }
-                }
-                return false;
+                return mono_ns(std::chrono::steady_clock::now()) - samples_.front().snapshot.enqueued_ns
+                    >= persist_delay_ns_;
             };
             std::chrono::milliseconds wait{15000};
             if (state_ == RecorderState::Recording && !samples_.empty()) {
-                wait = std::chrono::milliseconds{
-                    std::max<std::int64_t>(1, persist_delay_ns_ / 1'000'000)};
-                if (const auto* snap = std::get_if<PersistSnapshot>(&samples_.front())) {
-                    if (snap->enqueued_ns > 0) {
-                        const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                std::chrono::steady_clock::now().time_since_epoch())
-                                                .count();
-                        const auto remain = persist_delay_ns_ - (now_ns - snap->enqueued_ns);
-                        wait = std::chrono::milliseconds{std::max<std::int64_t>(1, remain / 1'000'000)};
-                    }
-                }
+                const auto age = mono_ns(std::chrono::steady_clock::now()) - samples_.front().snapshot.enqueued_ns;
+                wait = std::chrono::milliseconds{std::max<std::int64_t>(1, (persist_delay_ns_ - age) / 1'000'000)};
             }
             if (controls_.empty() && !batch_ready() && !stop.stop_requested())
                 cv_.wait_for(lock, wait);
@@ -601,17 +617,10 @@ void Recorder::writer_loop(std::stop_token stop) {
             const bool flush_all = stop.stop_requested() || !ctrls.empty() || state_ != RecorderState::Recording;
             const int take = flush_all ? static_cast<int>(samples_.size())
                                        : std::min(kPersistMaxSnapshots, static_cast<int>(samples_.size()));
+            snaps.reserve(take);
             for (int i = 0; i < take; ++i) {
-                std::uint64_t bytes = 64;
-                if (const auto* snap = std::get_if<PersistSnapshot>(&samples_.front())) {
-                    bytes = persist_bytes(*snap);
-                }
-                if (queue_bytes_ >= bytes) {
-                    queue_bytes_ -= bytes;
-                } else {
-                    queue_bytes_ = 0;
-                }
-                snaps.push_back(std::move(samples_.front()));
+                queue_bytes_ -= samples_.front().bytes;
+                snaps.push_back(std::move(samples_.front().snapshot));
                 samples_.pop_front();
             }
             stats_.queue_depth = static_cast<int>(samples_.size() + controls_.size());
@@ -625,102 +634,124 @@ void Recorder::writer_loop(std::stop_token stop) {
             last_heartbeat_ = now;
         }
 
-        std::int64_t dropped_flush = 0;
-        std::string drop_id;
+        const bool written = drain_snapshots(snaps, error);
+        bool stopping = !written;
+        std::string interrupt;
+        if (!written) {
+            interrupt = error;
+            ctrls.clear();
+        }
+        std::int64_t dropped_flush;
+        std::int64_t last_sample;
+        std::string id;
         {
             std::lock_guard lock(mutex_);
-            dropped_flush = pending_dropped_;
-            pending_dropped_ = 0;
-            drop_id = current_.id;
+            dropped_flush = std::exchange(pending_dropped_, 0);
+            id = current_.id;
+            last_sample = current_.last_sample_ns;
         }
-        if (dropped_flush > 0 && !drop_id.empty()) {
-            (void)store_.bump_dropped(drop_id, dropped_flush, error);
-        }
-
-        drain_snapshots(snaps, error);
-
-        bool stopping = false;
-        for (auto& c : ctrls) {
+        const bool lost_count = dropped_flush > 0 && !store_.bump_dropped(id, dropped_flush, error);
+        if (lost_count) {
             std::lock_guard lock(mutex_);
+            if (current_.id == id) pending_dropped_ += dropped_flush;
+            if (error.empty()) error = "falha ao registrar perdas da sessão";
+        }
+
+        while (!ctrls.empty()) {
+            auto c = std::move(ctrls.front());
+            ctrls.pop_front();
+            std::unique_lock lock(mutex_);
             if (c.kind == Control::Pause && state_ == RecorderState::Recording) {
                 state_ = RecorderState::Paused;
                 pause_origin_ = std::chrono::steady_clock::now();
-                (void)store_.update_state(current_.id, RecorderState::Paused, 0, 0, {}, error);
-                PersistMarker gap{"pause", "Pausa de gravação", "Lacuna; coleta ao vivo pode continuar.", 0};
-                if (current_.last_sample_ns) {
-                    gap.rel_ns = current_.last_sample_ns;
-                }
-                (void)store_.write_marker(current_.id, gap, error);
+                lock.unlock();
+                (void)store_.update_state(id, RecorderState::Paused, 0, 0, {}, error);
+                PersistMarker gap{"pause", "Pausa de gravação", "Lacuna; coleta ao vivo pode continuar.", last_sample};
+                (void)store_.write_marker(id, gap, error);
             } else if (c.kind == Control::Resume && state_ == RecorderState::Paused) {
                 pause_accum_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(
                                        std::chrono::steady_clock::now() - pause_origin_)
                                        .count();
                 state_ = RecorderState::Recording;
+                ++recording_generation_;
+                segment_start_ns_ = mono_ns(std::chrono::steady_clock::now());
+                last_telemetry_ns_ = 0;
                 ++frame_epoch_;
                 frame_floor_ns_ = frames::monotonic_ns();
-                frame_accepting_ = true;
-                (void)store_.update_state(current_.id, RecorderState::Recording, 0, 0, {}, error);
-            } else if (c.kind == Control::Stop &&
-                       (state_ == RecorderState::Recording || state_ == RecorderState::Paused ||
-                        state_ == RecorderState::Finalizing)) {
+                const auto pause = [](const Control& next) { return next.kind == Control::Pause; };
+                accepting_ = !stopping_ && std::ranges::none_of(ctrls, pause) && std::ranges::none_of(controls_, pause);
+                lock.unlock();
+                (void)store_.update_state(id, RecorderState::Recording, 0, 0, {}, error);
+            } else if (c.kind == Control::Stop) {
                 stopping = true;
-                frame_accepting_ = false;
+                interrupt = std::move(c.reason);
+                if (stats_.frames_dropped && interrupt.empty()) interrupt = "perda na persistência de frames";
                 frozen_elapsed_ns_ = recording_elapsed_ns_unlocked();
                 state_ = RecorderState::Finalizing;
-            } else if (c.kind == Control::Marker && !current_.id.empty()) {
-                (void)store_.write_marker(current_.id, c.marker, error);
+            } else if (c.kind == Control::Marker) {
+                lock.unlock();
+                (void)store_.write_marker(id, c.marker, error);
             }
         }
 
+        // Stop já fechou a admissão antes de retirar a fila inteira. Manter
+        // Finalizing até publicar o resultado e os custos do checkpoint.
+        const auto tfin = std::chrono::steady_clock::now();
+        RecorderState final_state = written ? RecorderState::Completed : RecorderState::Failed;
         if (stopping) {
-            const auto tfin = std::chrono::steady_clock::now();
-            std::deque<Item> rest;
-            {
-                std::lock_guard lock(mutex_);
-                rest.swap(samples_);
-                queue_bytes_ = 0;
-                stats_.queue_depth = static_cast<int>(controls_.size());
-                stats_.queue_bytes = 0;
+            if (lost_count) {
+                if (!interrupt.empty()) interrupt += "; ";
+                interrupt += "perdas não contabilizadas: " + std::to_string(dropped_flush);
             }
-            drain_snapshots(rest, error);
-            std::lock_guard lock(mutex_);
-            if (state_ != RecorderState::Failed) {
-                std::string interrupt;
-                for (const auto& c : ctrls)
-                    if (c.kind == Control::Stop && !c.reason.empty()) interrupt = c.reason;
-                if (stats_.frames_dropped && interrupt.empty()) interrupt = "perda na persistência de frames";
-                (void)store_.update_state(current_.id, RecorderState::Finalizing, 0, 0, interrupt, error);
-                const auto ended = static_cast<std::int64_t>(std::time(nullptr));
-                const bool finalized = store_.update_state(current_.id, RecorderState::Completed, ended,
-                                                           current_.last_sample_ns, interrupt, error);
-                state_ = finalized ? RecorderState::Completed : RecorderState::Failed;
-                current_.state = to_string(state_);
-            }
-            stats_.wal_bytes_peak = std::max(stats_.wal_bytes_peak, store_.sizes().wal_bytes);
-            (void)store_.checkpoint(true, stats_, error);
-            stats_.finalize_ms =
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tfin).count();
-            last_checkpoint_ = std::chrono::steady_clock::now();
+            if (written) (void)store_.update_state(id, RecorderState::Finalizing, 0, 0, interrupt, error);
+            const auto ended = static_cast<std::int64_t>(std::time(nullptr));
+            if (!store_.update_state(id, final_state, ended, last_sample, interrupt, error))
+                final_state = RecorderState::Failed;
         }
 
-        const bool poll_sizes = now - last_sizes_ >= std::chrono::seconds{2} || stopping;
-        bool need_checkpoint = false;
-        {
-            std::lock_guard lock(mutex_);
-            need_checkpoint = state_ == RecorderState::Recording && stats_.wal_bytes > kCheckpointWalBytes
-                && now - last_checkpoint_ >= std::chrono::seconds{8};
-        }
-        PersistenceStats sz{};
-        PersistenceStats ck{};
+        const bool poll_sizes = stopping || now - last_sizes_ >= std::chrono::seconds{2};
+        PersistenceStats sz, ck;
         if (poll_sizes) sz = store_.sizes();
-        if (need_checkpoint) {
-            (void)store_.checkpoint(false, ck, error);
-            last_checkpoint_ = now;
+        bool checkpoint = stopping;
+        if (!stopping && now - last_checkpoint_ >= std::chrono::seconds{8}) {
+            std::lock_guard lock(mutex_);
+            checkpoint = state_ == RecorderState::Recording && !stopping_
+                && (poll_sizes ? sz.wal_bytes : stats_.wal_bytes) > kCheckpointWalBytes;
+        }
+        const auto wal_before = sz.wal_bytes;
+        if (checkpoint) {
+            (void)store_.checkpoint(stopping, ck, error);
+            last_checkpoint_ = std::chrono::steady_clock::now();
             sz = store_.sizes();
         }
-        {
+        if (poll_sizes || checkpoint) {
+            auto costs = stats();
+            sample_writer_costs(costs);
+            last_sizes_ = std::chrono::steady_clock::now();
             std::lock_guard lock(mutex_);
-            if (need_checkpoint) {
+            // A coleta pode ter enfileirado dados ou contabilizado perdas durante o I/O.
+            stats_.io_write_bytes = costs.io_write_bytes;
+            stats_.writer_cpu_percent = costs.writer_cpu_percent;
+            stats_.writer_cpu_ms = costs.writer_cpu_ms;
+            stats_.persist_per_s = costs.persist_per_s;
+            stats_.useful_bytes_per_s = costs.useful_bytes_per_s;
+            stats_.io_write_bytes_per_s = costs.io_write_bytes_per_s;
+            stats_.txn_per_s = costs.txn_per_s;
+            stats_.write_amp = costs.write_amp;
+            stats_.db_bytes = sz.db_bytes;
+            stats_.wal_bytes = sz.wal_bytes;
+            stats_.wal_bytes_peak = std::max({stats_.wal_bytes_peak, wal_before, sz.wal_bytes});
+            stats_.shm_bytes = sz.shm_bytes;
+            stats_.exclusive = sz.exclusive;
+            if (!sz.journal_mode.empty()) {
+                stats_.journal_mode = sz.journal_mode;
+                stats_.synchronous = sz.synchronous;
+                stats_.wal_autocheckpoint = sz.wal_autocheckpoint;
+                stats_.page_size = sz.page_size;
+                stats_.journal_size_limit = sz.journal_size_limit;
+                stats_.busy_timeout_ms = sz.busy_timeout_ms;
+            }
+            if (checkpoint) {
                 stats_.checkpoint_ms = ck.checkpoint_ms;
                 stats_.wal_frames = ck.wal_frames;
                 stats_.wal_checkpointed = ck.wal_checkpointed;
@@ -730,28 +761,19 @@ void Recorder::writer_loop(std::stop_token stop) {
                 stats_.checkpoints += ck.checkpoints;
                 stats_.checkpoints_full += ck.checkpoints_full;
                 stats_.checkpoints_partial += ck.checkpoints_partial;
-                if (!ck.checkpoint_result.empty()) stats_.checkpoint_result = ck.checkpoint_result;
+                stats_.checkpoint_result = std::move(ck.checkpoint_result);
             }
-            if (poll_sizes || need_checkpoint) {
-                stats_.db_bytes = sz.db_bytes;
-                stats_.wal_bytes = sz.wal_bytes;
-                stats_.wal_bytes_peak = std::max(stats_.wal_bytes_peak, sz.wal_bytes);
-                stats_.shm_bytes = sz.shm_bytes;
-                if (!sz.journal_mode.empty()) {
-                    stats_.journal_mode = sz.journal_mode;
-                    stats_.synchronous = sz.synchronous;
-                    stats_.wal_autocheckpoint = sz.wal_autocheckpoint;
-                    stats_.page_size = sz.page_size;
-                    stats_.journal_size_limit = sz.journal_size_limit;
-                    stats_.busy_timeout_ms = sz.busy_timeout_ms;
-                }
-                last_sizes_ = now;
-                sample_writer_costs(stats_);
+            if (stopping) {
+                stats_.finalize_ms = std::chrono::duration<double, std::milli>(last_sizes_ - tfin).count();
+                state_ = final_state;
+                current_.state = to_string(state_);
             }
-            stats_.exclusive = store_.exclusive();
             if (!error.empty()) stats_.last_error = error;
+        } else if (!error.empty()) {
+            std::lock_guard lock(mutex_);
+            stats_.last_error = error;
         }
-        if (now - last_budget_ >= std::chrono::seconds{5}) {
+        if (!stopping && now - last_budget_ >= std::chrono::seconds{5}) {
             check_budgets();
             last_budget_ = now;
         }

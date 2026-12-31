@@ -13,15 +13,6 @@
 
 namespace {
 
-QVariantList toQList(const std::vector<double>& values) {
-    QVariantList list;
-    list.reserve(int(values.size()));
-    for (double v : values) {
-        list.push_back(v);
-    }
-    return list;
-}
-
 constexpr const char* kHistorySeries[] = {
     "cpu.utilization",
     "cpu.frequency",
@@ -29,6 +20,7 @@ constexpr const char* kHistorySeries[] = {
     "cpu.energy.package_watts",
     "cpu.temperature.package",
     "gpu.utilization",
+    "gpu.clock.sclk",
     "gpu.temperature",
     "gpu.power",
     "gpu.temperature.junction",
@@ -122,10 +114,11 @@ void TelemetryController::setUiActive(bool active) {
         return;
     }
     ui_active_ = active;
+    render_enabled_.store(active);
     applySchedulerPause();
     if (active) {
-        publishSeries();
-        emit snapshotChanged();
+        requestView();
+        if (live_.first) applySnapshot(*live_.first);
     }
     emit uiActiveChanged();
 }
@@ -141,7 +134,7 @@ void TelemetryController::setSessions(SessionController* sessions) {
 
 void TelemetryController::setIntervalMs(int ms) {
     scheduler_.set_interval(std::chrono::milliseconds{ms});
-    interval_ms_ = ms;
+    interval_ms_ = int(scheduler_.interval().count());
     emit snapshotChanged();
 }
 
@@ -150,17 +143,25 @@ void TelemetryController::setGraphicProfile(bool enabled) {
 }
 
 std::vector<std::pair<std::int64_t, double>> TelemetryController::copyHistory(const std::string& id) const {
-    const auto values = history_.values(id);
-    const auto times = history_.times(id);
     std::vector<std::pair<std::int64_t, double>> out;
-    const auto n = std::min(values.size(), times.size());
-    out.reserve(n);
-    for (std::size_t i = 0; i < n; ++i) {
-        if (times[i] > 0) {
-            out.emplace_back(times[i], values[i]);
-        }
-    }
+    std::lock_guard lock(history_mutex_);
+    out.reserve(history_.points(id).size());
+    for (const auto& p : history_.points(id))
+        if (p.monotonic_ns > 0) out.emplace_back(p.monotonic_ns, p.value);
     return out;
+}
+
+std::vector<perflens::temporal::SamplePoint> TelemetryController::copyHistory(
+    const std::string& id, std::int64_t from, std::int64_t to) const {
+    std::lock_guard lock(history_mutex_);
+    const auto& points = history_.points(id);
+    auto it = std::ranges::lower_bound(points, from, {}, &perflens::core::TimedValue::monotonic_ns);
+    const auto end = std::ranges::lower_bound(it, points.end(), to, {}, &perflens::core::TimedValue::monotonic_ns);
+    std::vector<perflens::temporal::SamplePoint> result;
+    result.reserve(end - it);
+    for (; it != end; ++it)
+        result.push_back({it->monotonic_ns, it->value, it->break_before, it->period_ns});
+    return result;
 }
 
 std::vector<perflens::core::ProcessRecord> TelemetryController::copyProcesses() const {
@@ -173,25 +174,12 @@ QString TelemetryController::appVersion() const {
 
 void TelemetryController::inspectDiagnostic(const QString& ruleId, qint64 startNs, int windowSeconds) {
     (void)ruleId;
-    std::lock_guard lock(engine_mutex_);
-    if (windowSeconds > 0) {
-        engine_.set_window_seconds(windowSeconds);
-    }
-    if (startNs > 0) {
-        engine_.set_cursor_ns(startNs);
-    }
-    publishTemporal();
-    emit temporalChanged();
+    inspectEvidence({}, startNs, windowSeconds);
 }
 
 void TelemetryController::inspectEvidence(const QVariantList& metrics, qint64 startNs, int windowSeconds) {
-    std::lock_guard lock(engine_mutex_);
-    if (windowSeconds > 0) {
-        engine_.set_window_seconds(windowSeconds);
-    }
-    if (startNs > 0) {
-        engine_.set_cursor_ns(startNs);
-    }
+    if (windowSeconds > 0) inspection_.seconds = windowSeconds;
+    inspection_.cursor = startNs > 0 ? startNs : view_.end;
     std::vector<std::string> ids;
     for (const auto& m : metrics) {
         if (ids.size() >= 6) {
@@ -203,11 +191,9 @@ void TelemetryController::inspectEvidence(const QVariantList& metrics, qint64 st
         }
     }
     if (!ids.empty()) {
-        engine_.set_selected_metrics(std::move(ids));
+        inspection_.metrics = std::move(ids);
     }
-    engine_.set_follow_live(false);
-    publishTemporal();
-    emit temporalChanged();
+    requestView();
 }
 
 void TelemetryController::setVisiblePanel(int panel) {
@@ -215,52 +201,90 @@ void TelemetryController::setVisiblePanel(int panel) {
 }
 
 void TelemetryController::enqueueSnapshot(perflens::core::TelemetrySnapshot snapshot) {
+    // Collection owns retention. Only the pending visual snapshot may be replaced.
+    appendHistory(snapshot);
+    LiveContext context;
     {
-        std::lock_guard lock(engine_mutex_);
-        engine_.ingest(snapshot);
-        diagnostics_.evaluate(snapshot, engine_);
+        engine_.ingest_live(snapshot);
         snapshot.stats.engine_duration_ms = engine_.engine_ms();
         snapshot.stats.engine_deferred = engine_.deferred();
+        snapshot.stats.dropped_snapshots = dropped_snapshots_.load();
+        diagnostics_.evaluate(snapshot, engine_);
         snapshot.stats.lua_duration_ms = diagnostics_.stats().total_ms;
         snapshot.stats.lua_deferred = diagnostics_.stats().deferred;
         snapshot.stats.lua_produced = diagnostics_.stats().produced;
         snapshot.stats.lua_failed = diagnostics_.stats().failed;
-        if (sessions_) {
-            sessions_->onTick(snapshot, diagnostics_.records(), engine_.events(), identity_raw_,
-                              interval_ms_, diagnostics_.rule_manifest());
-        }
+        context = {std::make_shared<const perflens::core::TelemetrySnapshot>(std::move(snapshot)),
+                   std::make_shared<const perflens::temporal::EvidencePack>(engine_.live_evidence())};
+    }
+    if (sessions_) {
+        sessions_->onSharedTick(context.first, diagnostics_.records(), engine_.events(), identity_raw_,
+                          int(context.first->interval.count()), manifest_);
+#ifdef PERFLENS_NATIVE_CAPTURE_ENABLED
+        if (auto* capture = sessions_->frameCapture())
+            linux_.set_monitored_processes(capture->monitored_processes());
+#endif
+    }
+    publish(std::move(context));
+}
+
+void TelemetryController::requestView() {
+    ++inspection_.revision;
+    scheduler_.request_view([this, request = inspection_] {
+        worker_revision_ = request.revision;
+        engine_.set_window_seconds(request.seconds);
+        engine_.set_selected_metrics(request.metrics);
+        if (request.cursor > 0) engine_.set_cursor_ns(request.cursor);
+        else engine_.set_follow_live(true);
+        publish({});
+    });
+}
+
+void TelemetryController::publish(LiveContext context) {
+    std::optional<View> next;
+    if (render_enabled_.load()) {
+        engine_.refresh_view();
+        auto& view = next.emplace();
+        view.revision = worker_revision_;
+        view.seconds = engine_.window_seconds();
+        view.begin = engine_.window_start_ns();
+        view.end = engine_.window_end_ns();
+        view.follow = engine_.follow_live();
+        view.expired = engine_.cursor_expired();
+        view.partial = engine_.evidence().deferred;
+        publishTemporal(view);
+        publishDiagnostics(view);
     }
     {
         std::lock_guard lock(pending_mutex_);
-        if (pending_) {
-            ++dropped_snapshots_;
+        if (context.first) {
+            if (pending_.first) ++dropped_snapshots_;
+            pending_.swap(context);
         }
-        pending_ = std::move(snapshot);
+        if (next) pending_view_.swap(next);
+        if (std::exchange(apply_queued_, true)) return;
     }
-    bool expected = false;
-    if (apply_queued_.compare_exchange_strong(expected, true)) {
-        QMetaObject::invokeMethod(
-            this, [this] { drainPending(); }, Qt::QueuedConnection);
-    }
+    QMetaObject::invokeMethod(this, [this] { drainPending(); }, Qt::QueuedConnection);
 }
 
 void TelemetryController::drainPending() {
-    std::optional<perflens::core::TelemetrySnapshot> snap;
+    LiveContext snap;
+    std::optional<View> next;
     {
         std::lock_guard lock(pending_mutex_);
         snap.swap(pending_);
+        next.swap(pending_view_);
+        apply_queued_ = false;
     }
-    if (snap) {
-        applySnapshot(std::move(*snap));
+    const bool update = ui_active_ && next && next->revision == inspection_.revision;
+    if (update) view_ = std::move(*next);
+    if (snap.first) {
+        live_ = std::move(snap);
+        if (ui_active_) applySnapshot(*live_.first);
     }
-    {
-        std::lock_guard lock(pending_mutex_);
-        if (pending_) {
-            QMetaObject::invokeMethod(
-                this, [this] { drainPending(); }, Qt::QueuedConnection);
-        } else {
-            apply_queued_.store(false);
-        }
+    if (update) {
+        emit temporalChanged();
+        emit diagnosticsChanged();
     }
 }
 
@@ -291,7 +315,12 @@ QVariantMap TelemetryController::metricToVariant(const perflens::core::MetricSam
         const QLocale loc;
         const auto num = [&](double v, int digits) { return loc.toString(v, 'f', digits); };
         QString display;
-        if (sample->unit == "%" || sample->unit == "°C" || sample->unit == "W" || sample->unit == "V") {
+        if (sample->unit == "lanes") {
+            display = QStringLiteral("×") + num(sample->value, 0);
+            map.insert(QStringLiteral("unit"), QString());
+        } else if (sample->unit == "V") {
+            display = num(sample->value, 3);
+        } else if (sample->unit == "%" || sample->unit == "°C" || sample->unit == "W") {
             display = num(sample->value, 1);
         } else if (sample->unit == "MHz") {
             if (sample->value >= 1000.0) {
@@ -342,29 +371,23 @@ QVariantMap TelemetryController::nodeToVariant(const perflens::core::TopologyNod
 }
 
 void TelemetryController::setTemporalWindowSeconds(int seconds) {
-    std::lock_guard lock(engine_mutex_);
-    engine_.set_window_seconds(seconds);
-    publishTemporal();
-    emit temporalChanged();
+    inspection_.seconds = seconds;
+    requestView();
 }
 
 void TelemetryController::inspectAt(qint64 ns) {
-    std::lock_guard lock(engine_mutex_);
-    engine_.set_cursor_ns(ns);
-    publishTemporal();
-    emit temporalChanged();
+    if (ns <= 0 || ns > view_.end) return;
+    inspection_.cursor = ns;
+    requestView();
 }
 
 void TelemetryController::returnToLive() {
-    std::lock_guard lock(engine_mutex_);
-    engine_.set_follow_live(true);
-    publishTemporal();
-    emit temporalChanged();
+    inspection_.cursor = 0;
+    requestView();
 }
 
 void TelemetryController::toggleTemporalMetric(const QString& id) {
-    std::lock_guard lock(engine_mutex_);
-    auto selected = engine_.selected_metrics();
+    auto& selected = inspection_.metrics;
     const auto key = id.toStdString();
     const auto it = std::find(selected.begin(), selected.end(), key);
     if (it != selected.end()) {
@@ -374,16 +397,20 @@ void TelemetryController::toggleTemporalMetric(const QString& id) {
     } else if (selected.size() < 6) {
         selected.push_back(key);
     }
-    engine_.set_selected_metrics(std::move(selected));
-    publishTemporal();
-    emit temporalChanged();
+    requestView();
 }
 
-void TelemetryController::publishTemporal() {
+void TelemetryController::publishTemporal(View& view) const {
     const auto pointsToList = [](const std::vector<perflens::temporal::SamplePoint>& points) {
         QVariantList values;
         QVariantList times;
-        for (const auto& p : points) {
+        const auto step = perflens::temporal::cadence_ns(points);
+        for (std::size_t i = 0; i < points.size(); ++i) {
+            const auto& p = points[i];
+            if (i && !perflens::temporal::continuous(points[i-1], p, step)) {
+                values.push_back(QVariant{});
+                times.push_back(qlonglong(p.monotonic_ns));
+            }
             values.push_back(p.value);
             times.push_back(QVariant::fromValue(qlonglong(p.monotonic_ns)));
         }
@@ -400,6 +427,13 @@ void TelemetryController::publishTemporal() {
         {"memory.used_ratio", "RAM", "seriesC"},
         {"vram.used_ratio", "VRAM", "seriesD"},
         {"storage.read_bytes_per_s", "Leitura", "seriesA"},
+        {"storage.write_bytes_per_s", "Escrita", "seriesB"},
+        {"cpu.pressure.some.avg10", "Pressão da CPU", "seriesC"},
+        {"memory.pressure.some.avg10", "Pressão de memória", "seriesB"},
+        {"storage.pressure.some.avg10", "Pressão de armazenamento", "seriesD"},
+        {"cpu.frequency", "Frequência da CPU", "seriesA"},
+        {"cpu.temperature.package", "Temperatura da CPU", "seriesA"},
+        {"gpu.power", "Potência da GPU", "seriesB"},
         {"network.rx_bytes_per_s", "Rede RX", "seriesB"},
         {"demo.correlated", "Demo correlacionada", "seriesC"},
         {"demo.uncorrelated", "Demo sem correlação", "seriesD"},
@@ -409,6 +443,7 @@ void TelemetryController::publishTemporal() {
     QVariantMap cursor_values;
     const auto cursor = engine_.cursor_ns();
     for (const auto& track : kTracks) {
+        if (!demonstration_ && std::string_view(track.id).starts_with("demo.")) continue;
         bool selected = false;
         for (const auto& id : engine_.selected_metrics()) {
             if (id == track.id) {
@@ -416,18 +451,14 @@ void TelemetryController::publishTemporal() {
                 break;
             }
         }
-        const auto pts = engine_.series(track.id);
+        const auto pts = selected ? engine_.series(track.id) : std::vector<perflens::temporal::SamplePoint>{};
         const auto [values, times] = pointsToList(pts);
-        QVariant nearest;
-        for (const auto& p : pts) {
-            if (p.monotonic_ns <= cursor) {
-                nearest = p.value;
-            }
-        }
-        if (nearest.isValid()) {
-            cursor_values.insert(QString::fromUtf8(track.id), nearest);
-        }
+        const auto step = pts.empty() ? 0 : pts.back().period_ns;
+        const auto gap = step ? 1.5 * step : 2.5e9;
+        if (!pts.empty() && cursor - pts.back().monotonic_ns <= gap && engine_.available_at_cursor(track.id))
+            cursor_values.insert(QString::fromUtf8(track.id), pts.back().value);
         QVariantMap row;
+        row.insert("gapNs", double(perflens::temporal::kRetentionNs));
         row.insert(QStringLiteral("id"), QString::fromUtf8(track.id));
         row.insert(QStringLiteral("label"), QString::fromUtf8(track.label));
         row.insert(QStringLiteral("color"), QString::fromUtf8(track.color));
@@ -437,12 +468,11 @@ void TelemetryController::publishTemporal() {
         row.insert(QStringLiteral("times"), times);
         tracks.push_back(row);
     }
-    temporal_tracks_ = std::move(tracks);
-    cursor_values_ = std::move(cursor_values);
+    view.tracks = std::move(tracks);
+    view.values = std::move(cursor_values);
 
     QVariantList events;
-    QVariantList markers;
-    for (const auto& event : engine_.events()) {
+    for (const auto& event : engine_.evidence().events) {
         QVariantMap row;
         row.insert(QStringLiteral("id"), QString::fromStdString(event.id));
         row.insert(QStringLiteral("type"), QString::fromUtf8(perflens::temporal::to_string(event.type)));
@@ -450,13 +480,13 @@ void TelemetryController::publishTemporal() {
         row.insert(QStringLiteral("startNs"), QVariant::fromValue(qlonglong(event.start_ns)));
         row.insert(QStringLiteral("endNs"), QVariant::fromValue(qlonglong(event.end_ns)));
         row.insert(QStringLiteral("active"), event.active);
-        row.insert(QStringLiteral("observed"), event.observed);
+        row.insert("insufficient", event.insufficient);
+        if (!event.insufficient) row.insert(QStringLiteral("observed"), event.observed);
         row.insert(QStringLiteral("baseline"), event.baseline);
         row.insert(QStringLiteral("evidence"), QString::fromStdString(event.evidence));
         events.push_back(row);
-        markers.push_back(QVariant::fromValue(qlonglong(event.start_ns)));
     }
-    temporal_events_ = std::move(events);
+    view.events = std::move(events);
 
     QVariantList stats;
     for (const auto& st : engine_.evidence().stats) {
@@ -465,33 +495,42 @@ void TelemetryController::publishTemporal() {
         row.insert(QStringLiteral("n"), int(st.n));
         row.insert(QStringLiteral("sufficient"), st.sufficient);
         row.insert(QStringLiteral("reason"), QString::fromStdString(st.insufficient_reason));
+        row.insert("coverage", std::min(1., st.covered_ns / (view.seconds * 1e9)));
+        if (!st.sufficient) { stats.push_back(row); continue; }
         row.insert(QStringLiteral("min"), st.min);
         row.insert(QStringLiteral("max"), st.max);
         row.insert(QStringLiteral("mean"), st.mean);
-        row.insert(QStringLiteral("twMean"), st.time_weighted_mean);
+        if (st.time_weighted) row.insert(QStringLiteral("twMean"), st.time_weighted_mean);
         row.insert(QStringLiteral("median"), st.median);
         row.insert(QStringLiteral("stddev"), st.stddev);
-        row.insert(QStringLiteral("p95"), st.p95);
+        if (st.p95_valid) row.insert(QStringLiteral("p95"), st.p95);
         row.insert(QStringLiteral("p95Valid"), st.p95_valid);
-        row.insert(QStringLiteral("p99"), st.p99);
+        if (st.p99_valid) row.insert(QStringLiteral("p99"), st.p99);
         row.insert(QStringLiteral("p99Valid"), st.p99_valid);
         row.insert(QStringLiteral("ewma"), st.ewma);
         row.insert(QStringLiteral("mad"), st.mad);
-        row.insert(QStringLiteral("slope"), st.slope_per_s);
+        if (st.trend_valid) row.insert(QStringLiteral("slope"), st.slope_per_s);
         row.insert(QStringLiteral("method"), QString::fromStdString(st.percentile_method));
         stats.push_back(row);
     }
-    temporal_stats_ = std::move(stats);
+    view.stats = std::move(stats);
 
     QVariantList corr;
     for (const auto& c : engine_.evidence().correlations) {
         QVariantMap row;
         row.insert(QStringLiteral("a"), QString::fromStdString(c.metric_a));
         row.insert(QStringLiteral("b"), QString::fromStdString(c.metric_b));
-        row.insert(QStringLiteral("pearson"), c.pearson);
-        row.insert(QStringLiteral("spearman"), c.spearman);
-        row.insert(QStringLiteral("lag"), c.lag_steps);
-        row.insert(QStringLiteral("lagSeconds"), c.lag_seconds);
+        if (c.valid) {
+            row.insert(QStringLiteral("pearson"), c.pearson);
+            row.insert(QStringLiteral("spearman"), c.spearman);
+            if (c.lag_steps) {
+                row.insert(QStringLiteral("lag"), c.lag_steps);
+                row.insert(QStringLiteral("lagSeconds"), c.lag_seconds);
+            }
+        }
+        row.insert("coverage", c.coverage);
+        row.insert("frequency", c.frequency_hz);
+        row.insert("alignment", c.aligned_fraction);
         row.insert(QStringLiteral("pairs"), int(c.pairs));
         row.insert(QStringLiteral("valid"), c.valid);
         row.insert(QStringLiteral("reason"), QString::fromStdString(c.reason));
@@ -499,16 +538,16 @@ void TelemetryController::publishTemporal() {
         row.insert(QStringLiteral("windowSeconds"), engine_.window_seconds());
         corr.push_back(row);
     }
-    temporal_correlations_ = std::move(corr);
+    view.correlations = std::move(corr);
 
     QVariantList limits;
     for (const auto& line : engine_.evidence().limitations) {
         limits.push_back(QString::fromStdString(line));
     }
-    evidence_limitations_ = std::move(limits);
+    view.limits = std::move(limits);
 }
 
-void TelemetryController::publishDiagnostics() {
+void TelemetryController::publishDiagnostics(View& view) const {
     QVariantList list;
     for (const auto& rec : diagnostics_.records()) {
         QVariantMap row;
@@ -531,7 +570,7 @@ void TelemetryController::publishDiagnostics() {
         row.insert(QStringLiteral("evidence"), ev);
         list.push_back(row);
     }
-    diagnostics_view_ = std::move(list);
+    view.diagnostics = std::move(list);
     QVariantMap st;
     st.insert(QStringLiteral("totalMs"), diagnostics_.stats().total_ms);
     st.insert(QStringLiteral("deferred"), diagnostics_.stats().deferred);
@@ -539,37 +578,29 @@ void TelemetryController::publishDiagnostics() {
     st.insert(QStringLiteral("failed"), diagnostics_.stats().failed);
     st.insert(QStringLiteral("disabled"), diagnostics_.stats().disabled);
     st.insert(QStringLiteral("rules"), diagnostics_.rule_count());
-    diagnostic_stats_view_ = std::move(st);
+    view.diagnosticStats = std::move(st);
 }
 
-void TelemetryController::applySnapshot(perflens::core::TelemetrySnapshot snapshot) {
+void TelemetryController::applySnapshot(const perflens::core::TelemetrySnapshot& snapshot) {
     const auto apply_t0 = std::chrono::steady_clock::now();
-    {
-        std::lock_guard lock(engine_mutex_);
-        publishTemporal();
-        publishDiagnostics();
-    }
     collection_state_ = QString::fromStdString(snapshot.collection_state);
     collection_detail_ = QString::fromStdString(snapshot.collection_detail);
-    interval_ms_ = int(snapshot.interval.count());
 
     QVariantMap metrics;
     for (const auto& [id, sample] : snapshot.samples) {
         metrics.insert(QString::fromStdString(id), metricToVariant(&sample));
     }
     metrics_ = std::move(metrics);
-    appendHistory(snapshot);
-    if (ui_active_) {
-        publishSeries();
-    }
+    publishSeries(std::chrono::duration_cast<std::chrono::nanoseconds>(snapshot.monotonic_ts.time_since_epoch()).count());
 
-    snapshot.stats.dropped_snapshots = dropped_snapshots_;
-    snapshot.stats.stored_samples = history_.stored_samples();
     QVariantMap inst;
     inst.insert(QStringLiteral("totalMs"), snapshot.stats.total_duration_ms);
     inst.insert(QStringLiteral("lagMs"), snapshot.stats.lag_ms);
     inst.insert(QStringLiteral("dropped"), QVariant::fromValue(qulonglong(snapshot.stats.dropped_snapshots)));
-    inst.insert(QStringLiteral("storedSamples"), int(snapshot.stats.stored_samples));
+    {
+        std::lock_guard lock(history_mutex_);
+        inst.insert(QStringLiteral("storedSamples"), int(history_.stored_samples()));
+    }
     inst.insert(QStringLiteral("selfCpu"), snapshot.stats.self_cpu_percent);
     inst.insert(QStringLiteral("selfCpuAvailable"), snapshot.stats.self_cpu_available);
     inst.insert(QStringLiteral("selfRss"), snapshot.stats.self_rss_bytes);
@@ -718,16 +749,17 @@ void TelemetryController::applySnapshot(perflens::core::TelemetrySnapshot snapsh
         map.insert(QStringLiteral("hwmon"), QString::fromStdString(sensor.hwmon));
         map.insert(QStringLiteral("controller"), QString::fromStdString(sensor.controller));
         map.insert(QStringLiteral("kind"), QString::fromStdString(sensor.kind));
-        map.insert(QStringLiteral("value"), sensor.value);
-        map.insert(QStringLiteral("display"),
-                   sensor.status == perflens::core::MetricStatus::Available
-                       ? QLocale().toString(sensor.value, 'f', 1)
-                       : QStringLiteral("—"));
+        const bool available = sensor.status == perflens::core::MetricStatus::Available && std::isfinite(sensor.value);
+        const int decimals = sensor.unit == "V" ? 3 : sensor.unit == "RPM" ? 0 : 1;
+        if (available) map.insert(QStringLiteral("value"), sensor.value);
+        map.insert(QStringLiteral("display"), available ? QLocale().toString(sensor.value, 'f', decimals)
+                                                         : QStringLiteral("—"));
+        if (sensor.has_crit && std::isfinite(sensor.crit))
+            map.insert(QStringLiteral("critical"), QLocale().toString(sensor.crit, 'f', decimals));
         map.insert(QStringLiteral("status"),
                    QString::fromUtf8(perflens::core::to_string(sensor.status).data()));
         map.insert(QStringLiteral("reason"), QString::fromStdString(sensor.unavailable_reason));
-        map.insert(QStringLiteral("available"),
-                   sensor.status == perflens::core::MetricStatus::Available);
+        map.insert(QStringLiteral("available"), available);
         sensors.push_back(map);
     }
     sensors_ = std::move(sensors);
@@ -756,36 +788,39 @@ void TelemetryController::applySnapshot(perflens::core::TelemetrySnapshot snapsh
                                 std::chrono::steady_clock::now() - apply_t0)
                                 .count());
     emit snapshotChanged();
-    emit temporalChanged();
-    emit diagnosticsChanged();
 }
 
 void TelemetryController::appendHistory(const perflens::core::TelemetrySnapshot& snapshot) {
-    for (const auto& [id, sample] : snapshot.samples) {
-        if (!sample.ingestible()) {
-            continue;
-        }
-        for (const char* series_id : kHistorySeries) {
-            if (id == series_id) {
-                const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                    sample.monotonic_ts.time_since_epoch())
-                                    .count();
-                history_.append(id, sample.value, ns);
-                break;
-            }
-        }
+    const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(snapshot.monotonic_ts.time_since_epoch()).count();
+    std::lock_guard lock(history_mutex_);
+    history_.advance(now);
+    for (const char* id : kHistorySeries) {
+        const auto* sample = perflens::core::find_sample(snapshot, id);
+        if (!sample || sample->freshness == perflens::core::ObservationFreshness::Reused
+            || sample->monotonic_ts > snapshot.monotonic_ts) continue;
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(sample->monotonic_ts.time_since_epoch()).count();
+        history_.append(id, sample->ingestible() ? sample->value : std::numeric_limits<double>::quiet_NaN(), ns);
     }
 }
 
-void TelemetryController::publishSeries() {
+void TelemetryController::publishSeries(std::int64_t now) {
     QVariantMap series;
     QVariantMap series_times;
     for (const char* id : kHistorySeries) {
-        series.insert(QString::fromUtf8(id), QVariant::fromValue(toQList(history_.values(id))));
-        QVariantList times;
-        for (const auto t : history_.times(id)) {
-            times.push_back(QVariant::fromValue(qlonglong(t)));
+        QVariantList values, times;
+        // The small overview plots show three minutes. Inspection retains the full history.
+        const auto row = copyHistory(id, now - 180'000'000'000LL, now + 1);
+        values.reserve(row.size());
+        times.reserve(row.size());
+        for (const auto& p : row) {
+            if (p.break_before && !values.isEmpty()) {
+                values.push_back(QVariant{});
+                times.push_back(qlonglong(p.monotonic_ns));
+            }
+            values.push_back(p.value);
+            times.push_back(qlonglong(p.monotonic_ns));
         }
+        series.insert(QString::fromUtf8(id), values);
         series_times.insert(QString::fromUtf8(id), times);
     }
     series_ = std::move(series);

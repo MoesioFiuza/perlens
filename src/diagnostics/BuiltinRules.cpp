@@ -19,7 +19,7 @@ return {
     if st.n < 8 then return nil end
     return {
       entity = "cpu",
-      title = "Atividade sustentada de CPU",
+      title = "Atividade elevada da CPU",
       observation = string.format("Busy %.1f %% (EWMA %.1f %%). PSI some %s. Load1 %s.",
         m.value, st.ewma,
         (psi and psi.available) and string.format("%.1f %%", psi.value) or "indisponível",
@@ -36,7 +36,7 @@ return {
 constexpr std::string_view kCpuFrequency = R"LUA(
 return {
   id = "cpu.frequency", version = 1, name = "Frequência", category = "cpu",
-  window_seconds = 60, interval_seconds = 5, required_metrics = { "cpu.frequency" },
+  window_seconds = 60, interval_seconds = 5, required_metrics = { "cpu.frequency", "cpu.utilization" },
   evaluate = function(ctx)
     local f = ctx:metric("cpu.frequency")
     local u = ctx:metric("cpu.utilization")
@@ -63,7 +63,7 @@ return {
 constexpr std::string_view kGpuStarvation = R"LUA(
 return {
   id = "gpu.starvation", version = 1, name = "GPU subutilizada", category = "gpu",
-  window_seconds = 60, interval_seconds = 5, required_metrics = { "gpu.utilization" },
+  window_seconds = 60, interval_seconds = 5, min_observations = 3, required_metrics = { "gpu.utilization", "cpu.utilization" },
   evaluate = function(ctx)
     local g = ctx:metric("gpu.utilization")
     local c = ctx:metric("cpu.utilization")
@@ -76,9 +76,9 @@ return {
     if not c or not c.available or c.value < 55 then return nil end
     return {
       entity = "gpu",
-      title = "Queda de utilização da GPU com CPU ocupada",
+      title = "Baixo uso da GPU com CPU ocupada",
       observation = string.format("GPU %.1f %% enquanto CPU %.1f %%. Correlação CPU×GPU: %s.",
-        g.value, c.value, (corr and corr.valid) and string.format("r=%.2f lag=%d", corr.pearson, corr.lag) or "insuficiente"),
+        g.value, c.value, (corr and corr.valid) and string.format("r=%.2f", corr.pearson) or "insuficiente"),
       hypothesis = "A GPU pode estar à espera de trabalho da CPU ou de I/O. Sem frametime não se afirma gargalo de jogo.",
       limitations = "Sem captura de frametime nem GPU por processo. PSI de I/O " .. ((io and io.available) and string.format("%.1f %%", io.value) or "ausente") .. ".",
       investigate = "Ver eventos de queda da GPU na análise temporal e PSI de CPU/I/O.",
@@ -100,7 +100,7 @@ return {
     if v.value < 80 then return nil end
     return {
       entity = "gpu",
-      title = "VRAM elevada de forma sustentada",
+      title = "Uso elevado de VRAM",
       observation = string.format("VRAM %.1f %% (EWMA %s). GTT %s.",
         v.value, (st and st.sufficient) and string.format("%.1f %%", st.ewma) or "n/d",
         (gtt and gtt.available) and string.format("%.1f %%", gtt.value) or "indisponível"),
@@ -123,15 +123,14 @@ return {
     local maj = ctx:metric("memory.faults.maj_per_s")
     local sin = ctx:metric("memory.swap_in_per_s")
     if not used or not used.available then return nil end
-    local psi_v = (psi and psi.available) and psi.value or 0
-    local maj_v = (maj and maj.available) and maj.value or 0
-    local sin_v = (sin and sin.available) and sin.value or 0
-    if used.value < 85 and psi_v < 8 and maj_v < 20 and sin_v < 10 then return nil end
+    local function high(m, limit) return m and m.available and m.value >= limit end
+    local function reading(m, unit) return m and m.available and string.format("%.1f%s", m.value, unit) or "—" end
+    if used.value < 85 and not high(psi, 8) and not high(maj, 20) and not high(sin, 10) then return nil end
     return {
       entity = "memory",
       title = "Sinais de pressão de memória",
-      observation = string.format("MemAvailable-based used %.1f %%. PSI some %.1f %%. Major faults %.1f/s. Swap-in %.1f/s.",
-        used.value, psi_v, maj_v, sin_v),
+      observation = string.format("RAM em uso %.1f %%. PSI some %s. Major faults %s. Swap-in %s.",
+        used.value, reading(psi, " %"), reading(maj, "/s"), reading(sin, "/s")),
       hypothesis = "Pode haver reclamação de páginas ou paging. Cache Linux não é desperdício; used usa MemAvailable.",
       limitations = "Swap ocupado isolado não prova pressão. zram pode absorver paging.",
       investigate = "Cruzar PSI full, Dirty/Writeback e processos por RSS.",
@@ -153,7 +152,10 @@ return {
     if disks then
       for i = 1, #disks do
         local d = disks[i]
-        detail = detail .. string.format(" %s q=%.2f busy=%.0f%% lat=%.2fms", d.id or "?", d.queue_depth or 0, d.busy_percent or 0, d.read_latency_ms or 0)
+        detail = detail .. string.format(" %s: fila %s, ocupação %s, latência %s.", d.id or "?",
+          d.queue_depth and string.format("%.2f", d.queue_depth) or "—",
+          d.busy_percent and string.format("%.0f %%", d.busy_percent) or "—",
+          d.read_latency_ms and string.format("%.2f ms", d.read_latency_ms) or "—")
       end
     end
     return {
@@ -198,7 +200,7 @@ return {
 constexpr std::string_view kNetwork = R"LUA(
 return {
   id = "network.quality", version = 1, name = "Qualidade de rede", category = "network",
-  window_seconds = 60, interval_seconds = 10, required_metrics = { "network.rx_bytes_per_s" },
+  window_seconds = 60, interval_seconds = 10, required_metrics = { "network.tcp.retrans_per_s" },
   evaluate = function(ctx)
     local re = ctx:metric("network.tcp.retrans_per_s")
     if not re or not re.available or re.value < 2 then return nil end
@@ -223,12 +225,12 @@ return {
     local procs = ctx:processes()
     if not procs or not procs[1] then return nil end
     local p = procs[1]
-    if (p.cpu or 0) < 25 then return nil end
+    if not p.cpu or p.cpu < 25 or not p.starttime then return nil end
     return {
-      entity = string.format("%s:%s", tostring(p.pid), tostring(p.starttime or 0)),
-      title = "Processo com CPU sustentada",
-      observation = string.format("%s pid=%s starttime=%s CPU %.1f %% RSS %.0f MiB.",
-        p.name or "?", tostring(p.pid), tostring(p.starttime or 0), p.cpu or 0, (p.memory or 0) / 1048576),
+      entity = string.format("%s:%s", tostring(p.pid), tostring(p.starttime)),
+      title = "Processo com uso elevado de CPU",
+      observation = string.format("%s (PID %s) · CPU %.1f %% · RSS %s",
+        p.name or "?", tostring(p.pid), p.cpu, p.memory and string.format("%.0f MiB", p.memory / 1048576) or "—"),
       hypothesis = "Um processo visível concentra tempo de CPU nesta amostra. Não é classificação de malware nem justificação para o terminar.",
       limitations = "Lista limitada aos processos legíveis. Identidade PID+starttime. Sem I/O se /proc/pid/io for acesso restrito.",
       investigate = "Confirmar persistência na tabela sem reset de seleção.",

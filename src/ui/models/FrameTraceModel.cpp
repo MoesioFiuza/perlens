@@ -197,8 +197,13 @@ bool isRate(std::string_view id) {
 }
 
 QVariantMap regionMap(const perflens::frames::RegionStats& r) {
-    return {{"n", qulonglong(r.n)}, {"mean", r.mean}, {"median", r.median}, {"min", r.min},
-            {"max", r.max}, {"p95", r.p95}, {"p95Valid", r.p95_valid}, {"complete", r.complete}};
+    QVariantMap out{{"n", qulonglong(r.n)}, {"p95Valid", r.p95_valid}, {"complete", r.complete}};
+    if (r.n) {
+        out.insert("mean", r.mean); out.insert("median", r.median);
+        out.insert("min", r.min); out.insert("max", r.max);
+    }
+    if (r.p95_valid) out.insert("p95", r.p95);
+    return out;
 }
 
 QVariantMap packInvestigation(const perflens::frames::InvestigationResult& r, const QStringList& visible) {
@@ -227,6 +232,10 @@ QVariantMap packInvestigation(const perflens::frames::InvestigationResult& r, co
         if (!visible.isEmpty() && !visible.contains(QString::fromStdString(c.id))) continue;
         QVariantList values, times;
         for (const auto& p : c.points) {
+            if (p.break_before && !values.isEmpty()) {
+                values.push_back(QVariant{});
+                times.push_back(qlonglong(p.monotonic_ns));
+            }
             values.push_back(p.value);
             times.push_back(qlonglong(p.monotonic_ns));
         }
@@ -366,6 +375,7 @@ void FrameTraceModel::setThreshold(double ms) {
     invalidate(true);
 }
 void FrameTraceModel::tick() {
+    if (telemetry_ && !telemetry_->uiActive()) return;
     if (task_.valid() && task_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         try {
             auto result = task_.get();
@@ -404,9 +414,12 @@ void FrameTraceModel::tick() {
                 emit investigationChanged();
             }
         } catch (const std::exception&) {
-            investigation_ = {{"open", true}, {"busy", false}, {"error", tr("Investigação indisponível")}};
-            emit investigationChanged();
+            if (!invCancel_ || !invCancel_->load()) {
+                investigation_ = {{"open", true}, {"busy", false}, {"error", tr("Investigação indisponível")}};
+                emit investigationChanged();
+            }
         }
+        if (std::exchange(invPending_, false)) runInvestigation();
     }
     bool refreshLive{};
 #ifdef PERFLENS_NATIVE_CAPTURE_ENABLED
@@ -606,7 +619,7 @@ void FrameTraceModel::submit() {
                     }
                     stream.last = std::max(stream.last, p.enter_ns);
                     ++stream.count;
-                    stream.covered += continuity.observe(p, 0, f.recording_epoch, false,
+                    stream.covered += continuity.observe(p, 0, f.recording_epoch, f.quality & db::FrameObservation::source_gap,
                         !(f.quality & db::FrameObservation::clock_regression), target);
                 }
             })) {
@@ -716,13 +729,16 @@ void FrameTraceModel::submit() {
 
 void FrameTraceModel::closeInvestigation() {
     if (invCancel_) invCancel_->store(true);
-    invToken_++;
+    invPending_ = false;
     investigation_ = {};
     emit investigationChanged();
 }
 
 void FrameTraceModel::investigate(double start, double durationMs, int kind, int windowSeconds) {
-    if (!std::isfinite(start) || start < 0) return;
+    if (!std::isfinite(start) || start < 0 || !std::isfinite(durationMs) || durationMs < 0) return;
+    const auto origin = view_.value("originNs").toULongLong();
+    if (origin > std::uint64_t(upper) || start * second + durationMs * 1e6 + 60. * second >= double(upper - origin))
+        return;
     invStart_ = start;
     invDuration_ = std::max(0.0, durationMs);
     invKind_ = kind;
@@ -742,20 +758,19 @@ void FrameTraceModel::toggleInvestigationSeries(const QString& id) {
     const auto i = invSeries_.indexOf(id);
     if (i >= 0) invSeries_.removeAt(i);
     else invSeries_.push_back(id);
-    if (!invTask_.valid() && investigation_.value("open").toBool()) {
-        auto charts = investigation_.value("charts");
-        (void)charts;
-        runInvestigation();
-    }
+    if (investigation_.value("open").toBool()) runInvestigation();
 }
 
 void FrameTraceModel::runInvestigation() {
     if (invCancel_) invCancel_->store(true);
+    if (invTask_.valid()) {
+        invPending_ = true;
+        return;
+    }
     auto flag = std::make_shared<std::atomic_bool>(false);
     invCancel_ = flag;
-    const auto token = ++invToken_;
     const auto selection = parseKey(selected_);
-    if (!selection) return;
+    if (!selection) { closeInvestigation(); return; }
     const auto source = source_;
     const auto dbPath = sessions_.recorder()->store().db_path();
     const bool demo = sessions_.demonstration() && source.isEmpty();
@@ -766,41 +781,34 @@ void FrameTraceModel::runInvestigation() {
     const auto visible = invSeries_;
     const auto originHint = view_.value("originNs").toULongLong();
     const auto streamKey = selected_;
+    std::uint64_t lastPresentation{};
+    for (const auto& entry : streams_) {
+        const auto stream = entry.toMap();
+        if (stream.value("key").toString() == streamKey) {
+            lastPresentation = stream.value("lastNs").toULongLong();
+            break;
+        }
+    }
     std::vector<perflens::frames::MetricBand> live;
     std::vector<perflens::core::ProcessRecord> procs;
     const auto originNs = static_cast<std::int64_t>(originHint);
-    const auto winNs = std::int64_t(window) * std::int64_t(second);
-    const auto eventAbs = originNs + std::int64_t(std::max(0.0, startRel) * second);
     if (!demo && source.isEmpty() && telemetry_) {
+        const auto radius = std::int64_t(window) * std::int64_t(second);
+        const auto event = originNs + std::int64_t(startRel * second);
+        const auto end = event + std::int64_t(std::max(1., durationMs) * 1e6) + radius;
         for (const char* id : kInvMetrics) {
             perflens::frames::MetricBand band;
             band.id = id;
             band.rate = isRate(id);
             band.unit = metricUnit(id).toStdString();
-            for (const auto& [t, v] : telemetry_->copyHistory(id))
-                band.points.push_back({t, v});
+            band.points = telemetry_->copyHistory(id, event - radius, end);
             if (!band.points.empty()) live.push_back(std::move(band));
         }
         procs = telemetry_->copyProcesses();
-    } else if (!demo && !source.isEmpty()) {
-        const auto t0 = eventAbs - originNs - winNs;
-        const auto t1 = eventAbs - originNs + winNs + std::int64_t(std::max(1.0, durationMs) * 1e6);
-        for (const char* id : kInvMetrics) {
-            auto win = sessions_.recorder()->store().query_series(source.toStdString(), id, t0, t1, 4000, false);
-            perflens::frames::MetricBand band;
-            band.id = id;
-            band.unit = win.unit;
-            band.rate = isRate(id);
-            for (const auto& p : win.points) {
-                if (p.value) band.points.push_back({originNs + p.rel_ns, *p.value});
-            }
-            if (!band.points.empty()) live.push_back(std::move(band));
-        }
     }
 #ifdef PERFLENS_NATIVE_CAPTURE_ENABLED
     auto* capture = sessions_.frameCapture();
 #endif
-    if (invTask_.valid()) invTask_.wait();
     invTask_ = std::async(std::launch::async, [=]() -> QVariantMap {
         using namespace perflens::frames;
         if (flag->load()) return {};
@@ -874,27 +882,70 @@ void FrameTraceModel::runInvestigation() {
             const auto& [proc, inst, dev, queue] = selection->first;
             db::FrameReplayScope scope{proc.first, proc.second, inst, dev, queue};
             std::int64_t pos{}, lastId = std::numeric_limits<std::int64_t>::max();
-            std::uint64_t prev{};
+            Registry continuity;
             while (!flag->load()) {
                 const auto page = db::SessionStore::read_frames(sql.get(), source.toStdString(), pos, lastId,
                     std::int64_t(range.from), std::int64_t(range.to), 1024, error, scope);
-                if (!error.empty()) break;
+                if (!error.empty()) return {{"open", true}, {"busy", false}, {"error", QString::fromStdString(error)}};
                 for (const auto& row : page) {
                     pos = row.cursor;
-                    const auto& p = row.observation.call;
-                    FrameInterval iv;
-                    iv.end_ns = p.enter_ns;
-                    if (prev && p.enter_ns > prev) iv.interval_ns = p.enter_ns - prev;
-                    prev = p.enter_ns;
-                    iv.boundary = row.observation.quality & db::FrameObservation::source_gap;
-                    q.frames.push_back(iv);
+                    const auto& f = row.observation;
+                    const bool missing = f.quality & db::FrameObservation::source_gap;
+                    q.capture_loss |= missing;
+                    continuity.observe(f.call, 0, f.recording_epoch, missing,
+                        !(f.quality & db::FrameObservation::clock_regression), selection->second);
                 }
                 if (page.size() < 1024) break;
             }
-            q.metrics = live;
+            if (flag->load()) return {};
+            if (auto it = continuity.series.find(*selection); it != continuity.series.end()) {
+                q.capture_loss |= it->second.removed_through != 0;
+                for (const auto& p : it->second.recent) {
+                    FrameInterval iv;
+                    iv.end_ns = p.end;
+                    iv.interval_ns = p.interval;
+                    iv.failed = p.failed || p.invalid_time;
+                    iv.boundary = p.boundary;
+                    q.frames.push_back(iv);
+                }
+            }
+            db::SqliteStmt samples;
+            if (!samples.prepare(sql.get(),
+                    "SELECT s.rel_ns,s.value,s.status,s.freshness,m.unit FROM metric_samples s "
+                    "JOIN session_metrics m ON m.id=s.metric_row AND m.session_id=s.session_id "
+                    "WHERE s.session_id=? AND m.metric_id=? AND s.rel_ns>=? AND s.rel_ns<? ORDER BY s.rel_ns",
+                    error)) return {{"open", true}, {"busy", false}, {"error", QString::fromStdString(error)}};
+            for (const char* id : kInvMetrics) {
+                samples.reset();
+                samples.bind_text(1, q.session_id);
+                samples.bind_text(2, id);
+                samples.bind_int64(3, std::max<std::int64_t>(0, std::int64_t(range.from) - originNs));
+                samples.bind_int64(4, std::int64_t(range.to) - originNs);
+                MetricBand band;
+                band.id = id;
+                band.rate = isRate(id);
+                bool gap = false;
+                int rc;
+                while ((rc = samples.step()) == SQLITE_ROW) {
+                    if (flag->load()) return {};
+                    if (samples.column_text(3) == "reused") continue;
+                    if (samples.column_null(1) || samples.column_text(2) != "available"
+                        || samples.column_text(3) != "fresh" || !std::isfinite(samples.column_double(1))) {
+                        gap = true;
+                        continue;
+                    }
+                    if (band.points.size() >= perflens::core::SeriesHistory::max_points)
+                        return {{"open", true}, {"busy", false}, {"error", tr("Intervalo de investigação muito longo")}};
+                    if (band.points.empty()) band.unit = samples.column_text(4);
+                    band.points.push_back({originNs + samples.column_int64(0), samples.column_double(1), gap});
+                    gap = false;
+                }
+                if (rc != SQLITE_DONE) return {{"open", true}, {"busy", false}, {"error", tr("Falha ao ler as métricas")}};
+                if (!band.points.empty()) q.metrics.push_back(std::move(band));
+            }
         }
-        const auto newest = q.frames.empty() ? q.event.end : q.frames.back().end_ns;
-        q.future_complete = newest >= q.event.end + std::uint64_t(window) * second;
+        // The query ends before range.to; the stream extent establishes whether it has elapsed.
+        q.future_complete = q.future_complete && lastPresentation >= range.to;
         const auto clocks = perflens::core::check_clock_domain();
         q.clocks_aligned = clocks.same_domain;
         q.clock_note = clocks.note;

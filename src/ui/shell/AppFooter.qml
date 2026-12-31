@@ -45,7 +45,7 @@ Item {
 
         StatusIndicator {
             status: telemetry.collectionPaused ? "paused" : telemetry.collectionState
-            label: telemetry.collectionPaused ? I18n.collectionPaused
+            label: telemetry.collectionPaused ? (telemetry.demonstration ? I18n.demonstration + " · " : "") + I18n.collectionPaused
                 : telemetry.demonstration ? I18n.demonstration
                 : telemetry.collectionState === "live" ? I18n.live
                 : telemetry.collectionState === "not-implemented" ? I18n.unavailable : qsTr("Iniciando")

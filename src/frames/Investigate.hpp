@@ -166,7 +166,7 @@ inline RegionStats region_of(std::span<const temporal::SamplePoint> pts, std::in
                              bool complete) {
     std::vector<temporal::SamplePoint> cut;
     for (const auto& p : pts) {
-        if (p.monotonic_ns >= a && p.monotonic_ns < b) {
+        if (p.monotonic_ns >= a && p.monotonic_ns < b && std::isfinite(p.value)) {
             cut.push_back(p);
         }
     }
@@ -175,9 +175,10 @@ inline RegionStats region_of(std::span<const temporal::SamplePoint> pts, std::in
     out.end_ns = b;
     out.complete = complete;
     out.n = cut.size();
-    if (cut.size() >= 2) {
-        out.coverage_ns = cut.back().monotonic_ns - cut.front().monotonic_ns;
-    }
+    const auto step = temporal::cadence_ns(cut);
+    for (std::size_t i = 1; i < cut.size(); ++i)
+        if (temporal::continuous(cut[i-1], cut[i], step))
+            out.coverage_ns += cut[i].monotonic_ns - cut[i-1].monotonic_ns;
     if (cut.empty()) {
         return out;
     }
@@ -205,35 +206,24 @@ inline RegionStats region_of(std::span<const temporal::SamplePoint> pts, std::in
 inline std::vector<temporal::SamplePoint> frame_points(std::span<const FrameInterval> frames, std::int64_t a,
                                                        std::int64_t b) {
     std::vector<temporal::SamplePoint> out;
+    bool gap = false;
     for (const auto& f : frames) {
         if (f.failed || f.boundary || !f.interval_ns || f.interval_ns > kNs) {
+            gap = true;
             continue;
         }
         const auto t = static_cast<std::int64_t>(f.end_ns);
         if (t >= a && t < b) {
-            out.push_back({t, static_cast<double>(f.interval_ns) / 1e6});
+            out.push_back({t, static_cast<double>(f.interval_ns) / 1e6, gap, std::int64_t(f.interval_ns)});
+            gap = false;
         }
     }
     return out;
 }
 
 inline std::int64_t median_step(std::span<const temporal::SamplePoint> pts) {
-    if (pts.size() < 2) {
-        return kNs;
-    }
-    std::vector<std::int64_t> dt;
-    dt.reserve(pts.size());
-    for (std::size_t i = 1; i < pts.size(); ++i) {
-        const auto d = pts[i].monotonic_ns - pts[i - 1].monotonic_ns;
-        if (d > 0) {
-            dt.push_back(d);
-        }
-    }
-    if (dt.empty()) {
-        return kNs;
-    }
-    std::ranges::sort(dt);
-    return dt[dt.size() / 2];
+    const auto step = temporal::cadence_ns(pts);
+    return step > 0 ? step : kNs;
 }
 
 // One hardware sample → at most one frametime aggregate. Frames stay available unbinned for inspection.
@@ -245,86 +235,39 @@ inline std::vector<temporal::SamplePoint> bin_frames(std::span<const temporal::S
         return out;
     }
     std::size_t i = 0;
+    bool gap = false;
     for (const auto& m : metric) {
+        if (!std::isfinite(m.value) || m.monotonic_ns < 0) continue;
         std::vector<double> acc;
         while (i < frames.size() && frames[i].monotonic_ns < m.monotonic_ns - half) {
+            gap |= frames[i].break_before;
             ++i;
         }
         auto j = i;
-        while (j < frames.size() && frames[j].monotonic_ns <= m.monotonic_ns + half) {
-            acc.push_back(frames[j].value);
+        while (j < frames.size() && frames[j].monotonic_ns - m.monotonic_ns < half) {
+            gap |= frames[j].break_before;
+            if (std::isfinite(frames[j].value)) acc.push_back(frames[j].value);
             ++j;
         }
+        i = j;
         if (acc.empty()) {
+            gap = true;
             continue;
         }
         std::ranges::sort(acc);
-        out.push_back({m.monotonic_ns, acc[acc.size() / 2]});
+        out.push_back({m.monotonic_ns, acc[acc.size() / 2], gap || m.break_before, m.period_ns});
+        gap = false;
     }
     return out;
 }
 
 inline temporal::CorrelationResult associate(const std::string& metric, std::span<const temporal::SamplePoint> frames,
-                                             std::span<const temporal::SamplePoint> hw, std::int64_t tolerance) {
-    temporal::CorrelationResult r;
-    r.metric_a = "frametime.ms";
-    r.metric_b = metric;
-    r.limitation = "Correlação não implica causalidade. Associação a defasagem 0.";
-    const auto binned = bin_frames(frames, hw, std::max<std::int64_t>(tolerance / 2, 1));
-    if (binned.size() < kMinPairs || hw.size() < kMinPairs) {
-        r.reason = "Observações insuficientes para correlação (mínimo 12 pares)";
-        return r;
-    }
-    std::vector<double> xs, ys;
-    std::vector<char> used(hw.size(), 0);
-    std::size_t j = 0;
-    for (const auto& pa : binned) {
-        while (j + 1 < hw.size() && hw[j + 1].monotonic_ns <= pa.monotonic_ns) {
-            ++j;
-        }
-        std::size_t best = hw.size();
-        std::int64_t best_dt = tolerance + 1;
-        const auto from = j > 0 ? j - 1 : 0;
-        const auto to = std::min(hw.size(), j + 2);
-        for (std::size_t k = from; k < to; ++k) {
-            if (used[k]) {
-                continue;
-            }
-            const auto dt = std::llabs(hw[k].monotonic_ns - pa.monotonic_ns);
-            if (dt < best_dt) {
-                best_dt = dt;
-                best = k;
-            }
-        }
-        if (best < hw.size() && best_dt <= tolerance) {
-            used[best] = 1;
-            xs.push_back(pa.value);
-            ys.push_back(hw[best].value);
-        }
-    }
-    r.pairs = xs.size();
-    if (xs.size() < kMinPairs) {
-        r.reason = "Cobertura temporal insuficiente após alinhamento";
-        return r;
-    }
-    auto var_zero = [](const std::vector<double>& v) {
-        const auto [mn, mx] = std::minmax_element(v.begin(), v.end());
-        return *mx - *mn < 1e-12;
-    };
-    if (var_zero(xs) || var_zero(ys)) {
-        r.reason = "Variância nula numa das séries";
-        return r;
-    }
-    r.pearson = temporal::pearson(xs, ys);
-    r.spearman = temporal::pearson(temporal::ranks(xs), temporal::ranks(ys));
-    r.valid = true;
-    const auto span = hw.empty() ? 0 : (hw.back().monotonic_ns - hw.front().monotonic_ns);
-    r.coverage = span > 0 ? static_cast<double>(r.pairs) * 1e9 / static_cast<double>(span) : 0.0;
-    const double step = (hw.size() > 1 && span > 0)
-                            ? static_cast<double>(span) / (1e9 * static_cast<double>(hw.size() - 1))
-                            : static_cast<double>(tolerance) / 1e9;
-    temporal::apply_limited_lag(r, xs, ys, step);
-    return r;
+                                             std::span<const temporal::SamplePoint> hw, std::int64_t tolerance,
+                                             std::int64_t window_ns = 0) {
+    const auto width = std::min(median_step(hw), tolerance);
+    const auto binned = bin_frames(frames, hw, std::max<std::int64_t>(width / 2, 1));
+    // Aggregates already carry their hardware timestamp; never borrow the next sample.
+    return temporal::correlate_aligned("frametime.ms", metric, binned, {hw.begin(), hw.end()}, 0, window_ns);
 }
 
 inline EvidenceItem evidence_delta(const MetricBand& band, const RegionStats& before, const RegionStats& during,
@@ -448,11 +391,8 @@ inline InvestigationResult investigate(const InvestigationQuery& q) {
                            "Resolução insuficiente para o evento.";
             out.limitations.emplace_back(band.id + ": resolução maior que o evento.");
         }
-        out.charts.push_back(std::move(c));
-
         const auto before = region_of(band.points, out.before_start, ev0, true);
         const auto during = region_of(band.points, ev0, ev1, true);
-        const auto after = region_of(band.points, ev1, out.after_end, q.future_complete);
         during_hw.emplace_back(band.id, during);
         auto evd = evidence_delta(band, before, during, ev0);
         evd.favorable = std::abs(evd.relative) >= 0.15 && during.n >= 2 && before.n >= 2;
@@ -460,12 +400,13 @@ inline InvestigationResult investigate(const InvestigationQuery& q) {
         out.evidence.push_back(std::move(evd));
 
         if (band.points.size() >= kMinPairs && ft_all.size() >= kMinPairs) {
-            auto assoc = associate(band.id, ft_all, band.points, std::max(c.resolution_ns, std::int64_t{250'000'000}));
+            auto assoc = associate(band.id, ft_all, band.points, std::max(c.resolution_ns, std::int64_t{250'000'000}),
+                                   out.after_end - out.before_start);
             if (assoc.valid) {
                 out.associations.push_back(std::move(assoc));
             }
         }
-        (void)after;
+        out.charts.push_back(std::move(c));
     }
 
     const auto gpu = find_region(during_hw, "gpu.utilization");

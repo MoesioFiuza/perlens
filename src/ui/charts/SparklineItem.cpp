@@ -6,10 +6,11 @@
 #include <QSGNode>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace {
 
-QVector<qreal> fromVariantList(const QVariantList& list) {
+QVector<qreal> fromVariantList(const QVariantList& list, bool keepGaps = false) {
     QVector<qreal> out;
     out.reserve(list.size());
     for (const auto& item : list) {
@@ -17,6 +18,8 @@ QVector<qreal> fromVariantList(const QVariantList& list) {
         const qreal v = item.toReal(&ok);
         if (ok && std::isfinite(v)) {
             out.push_back(v);
+        } else if (keepGaps) {
+            out.push_back(std::numeric_limits<qreal>::quiet_NaN());
         }
     }
     return out;
@@ -57,7 +60,7 @@ QVariantList SparklineItem::values() const {
 }
 
 void SparklineItem::setValues(const QVariantList& values) {
-    values_ = fromVariantList(values);
+    values_ = fromVariantList(values, true);
     emit valuesChanged();
     update();
 }
@@ -71,7 +74,7 @@ QVariantList SparklineItem::valuesBelow() const {
 }
 
 void SparklineItem::setValuesBelow(const QVariantList& values) {
-    values_below_ = fromVariantList(values);
+    values_below_ = fromVariantList(values, true);
     emit valuesBelowChanged();
     update();
 }
@@ -87,6 +90,16 @@ QVariantList SparklineItem::timestamps() const {
 void SparklineItem::setTimestamps(const QVariantList& values) {
     timestamps_ = fromVariantList(values);
     emit timestampsChanged();
+    update();
+}
+
+QVariantList SparklineItem::timestampsBelow() const {
+    return QVariantList(timestamps_below_.cbegin(), timestamps_below_.cend());
+}
+
+void SparklineItem::setTimestampsBelow(const QVariantList& values) {
+    timestamps_below_ = fromVariantList(values);
+    emit timestampsBelowChanged();
     update();
 }
 
@@ -247,6 +260,7 @@ QSGNode* SparklineItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*) 
         maxv = 1;
         auto consider = [&](const QVector<qreal>& series) {
             for (qreal v : series) {
+                if (!std::isfinite(v)) continue;
                 minv = std::min(minv, v);
                 maxv = std::max(maxv, v);
             }
@@ -258,19 +272,26 @@ QSGNode* SparklineItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*) 
         }
     }
 
-    const bool timed = timestamps_.size() == values_.size() && timestamps_.size() >= 2
-        && timestamps_.last() > timestamps_.first();
+    const auto& lower_times = timestamps_below_.isEmpty() ? timestamps_ : timestamps_below_;
+    const auto has_times = [](const auto& times, const auto& series) {
+        return times.size() == series.size() && times.size() >= 2 && times.last() > times.first();
+    };
+    const bool timed = has_times(timestamps_, values_);
+    const bool below_timed = bidirectional_ && has_times(lower_times, values_below_);
     const bool domain = domain_end_ > domain_start_;
-    const qreal t0 = domain ? domain_start_ : (timed ? timestamps_.first() : 0);
-    const qreal span_t = domain ? (domain_end_ - domain_start_) : (timed ? (timestamps_.last() - timestamps_.first()) : 1);
+    qreal t0 = timed ? timestamps_.first() : 0;
+    qreal t1 = timed ? timestamps_.last() : 1;
+    if (below_timed) {
+        t0 = timed ? std::min(t0, lower_times.first()) : lower_times.first();
+        t1 = timed ? std::max(t1, lower_times.last()) : lower_times.last();
+    }
+    if (domain) {
+        t0 = domain_start_;
+        t1 = domain_end_;
+    }
+    const qreal span_t = t1 - t0;
     const qreal span = std::max(1e-6, maxv - minv);
 
-    const auto x_at = [&](int i, int count) {
-        if (timed && i < timestamps_.size()) {
-            return ((timestamps_.at(i) - t0) / span_t) * w;
-        }
-        return count <= 1 ? 0.0 : (qreal(i) / qreal(count - 1)) * w;
-    };
     const auto y_at = [&](qreal v, qreal y0, qreal y1, bool invert) {
         qreal n = (v - minv) / span;
         n = std::clamp(n, 0.0, 1.0);
@@ -282,19 +303,31 @@ QSGNode* SparklineItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*) 
         if (series.size() < 2) {
             return;
         }
+        const auto& times = invert ? lower_times : timestamps_;
+        const bool use_times = invert ? below_timed : timed;
         QVector<QPointF> seg;
         auto flush = [&] {
+            if (seg.size() == 1) {
+                // An isolated extremum is still visible, without crossing the gap.
+                const auto point = seg.front();
+                seg.front().setX(point.x() - 0.75);
+                seg.push_back({point.x() + 0.75, point.y()});
+            }
             if (seg.size() >= 2) {
                 root->appendChildNode(makeLineNode(seg, color, line_width_));
             }
             seg.clear();
         };
         for (int i = 0; i < series.size(); ++i) {
-            if (timed && i > 0 && i < timestamps_.size()
-                && timestamps_.at(i) - timestamps_.at(i - 1) > gap_ns_) {
+            if (!std::isfinite(series[i])) {
+                flush();
+                continue;
+            }
+            if (use_times && i > 0 && times.at(i) - times.at(i - 1) > gap_ns_) {
                 flush();
             }
-            seg.push_back(QPointF(x_at(i, series.size()), y_at(series[i], y0, y1, invert)));
+            const qreal x = use_times ? (times.at(i) - t0) / span_t : qreal(i) / qreal(series.size() - 1);
+            seg.push_back(QPointF(x * w, y_at(series[i], y0, y1, invert)));
         }
         flush();
     };
@@ -317,7 +350,6 @@ QSGNode* SparklineItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*) 
             const qreal x = ((marker - t0) / span_t) * w;
             root->appendChildNode(makeLineNode(QVector<QPointF>{{x, 0}, {x, h}}, cursor_color_, 1.0));
         }
-        const qreal t1 = t0 + span_t;
         if (show_cursor_ && cursor_time_ >= t0 && cursor_time_ <= t1) {
             const qreal x = ((cursor_time_ - t0) / span_t) * w;
             root->appendChildNode(makeLineNode(QVector<QPointF>{{x, 0}, {x, h}}, cursor_color_, 1.2));

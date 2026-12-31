@@ -1,7 +1,10 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 #include "TraceData.hpp"
 
 namespace perflens::sessions { class Recorder; }
@@ -19,6 +22,8 @@ public:
     const std::string& socket_path() const;
     void pause_recording();
     void stop_recording();
+    // Host PID and start ticks at the last receiver check. Empty also on contention.
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> monitored_processes() const;
     TraceData trace(const std::optional<StreamKey>& selection);
     void set_threshold(double ms);
 

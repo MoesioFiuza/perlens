@@ -25,8 +25,8 @@ public:
     [[nodiscard]] const std::string& isolation_detail() const { return isolation_detail_; }
     [[nodiscard]] pid_t worker_pid() const noexcept { return pid_; }
 
-    bool probe();
-    [[nodiscard]] IpcResponse call(const IpcRequest& req, int timeout_ms);
+    bool probe(std::stop_token stop = {});
+    [[nodiscard]] IpcResponse call(const IpcRequest& req, int timeout_ms, std::stop_token stop = {});
     void terminate();
 
     struct Cost {
@@ -40,11 +40,10 @@ public:
     [[nodiscard]] const Cost& cost() const { return cost_; }
 
 private:
-    [[nodiscard]] bool ensure_started();
+    [[nodiscard]] bool ensure_started(std::stop_token stop);
     std::string binary_;
     pid_t pid_{-1};
-    int to_worker_{-1};
-    int from_worker_{-1};
+    int socket_{-1};
     bool isolation_ok_{false};
     std::string isolation_detail_{"worker não iniciado"};
     Cost cost_{};

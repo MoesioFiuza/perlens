@@ -19,6 +19,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <poll.h>
 #include <set>
@@ -173,6 +174,19 @@ struct Receiver {
         }
         if (!recorder->ingest_frames(std::exchange(staging, {}), std::move(origin))) stage_rejected += count;
     }
+
+    void reclaim_ended() {
+        if (std::ranges::none_of(producers, [](const auto& entry) { return entry.second.ended; })) return;
+        // Staged observations still need the identity stored in producers.
+        flush();
+        registry.reclaim_ended();
+        std::erase_if(queues, [&](const auto& entry) {
+            const auto it = producers.find(std::get<0>(entry.first));
+            return it == producers.end() || it->second.ended;
+        });
+        std::erase_if(producers, [](const auto& entry) { return entry.second.ended; });
+    }
+
     // Limpeza de claims: no arranque e, depois, no máximo a cada dez minutos.
     void sweep() {
         const auto now = std::chrono::steady_clock::now();
@@ -214,16 +228,6 @@ struct Receiver {
         }
         p.pid = unsigned(cred.pid);
         const ProcessKey process{p.pid, p.process_start};
-        auto reclaim_ended = [&] {
-            for (auto it = producers.begin(); it != producers.end();) {
-                if (!it->second.ended) {
-                    ++it;
-                    continue;
-                }
-                std::erase_if(queues, [&](const auto& q) { return std::get<0>(q.first) == it->first; });
-                it = producers.erase(it);
-            }
-        };
         auto producer = producers.find(process);
         if (producer == producers.end()) {
             if (producers.size() == limit) reclaim_ended();
@@ -259,6 +263,11 @@ struct Receiver {
             reclaim_ended();
             if (queues.size() == limit) { ++excluded; return; }
         }
+        // Multiple swapchains can exhaust the projection budget before the queue budget.
+        if (registry.series.size() + p.target_count > Registry::max_series
+            && std::any_of(p.targets.begin(), p.targets.begin() + p.target_count, [&](const Target& target) {
+                return target.swapchain && !registry.series.contains({qk, target.swapchain});
+            })) reclaim_ended();
         auto& q = queues[qk];
         if (p.sequence == q.seq) { ++q.duplicate; return; }
         if (p.sequence < q.seq) {
@@ -338,16 +347,21 @@ struct Receiver {
     }
     void detect_exits(int fd) {
         std::vector<ProcessKey> candidates;
-        for (auto& [k, p] : producers) {
-            if (!p.ended && process_start(k.first) != k.second) candidates.push_back(k);
+        for (const auto& [k, p] : producers) {
+            if (p.ended) continue;
+            const auto start = process_start(k.first);
+            // A transient /proc failure alone does not prove the producer exited.
+            if (start ? start != k.second : (::kill(k.first, 0) < 0 && errno == ESRCH))
+                candidates.push_back(k);
         }
-        // Probe exit before the drain: datagrams queued by the old producer remain eligible.
-        const bool drained = !candidates.empty() && drain(fd) < 256 && (errno == EAGAIN || errno == EWOULDBLOCK);
+        // Every datagram is identity-checked in accept(). Other live producers
+        // keeping the socket busy must not postpone exit indefinitely.
+        if (!candidates.empty()) drain(fd);
         const auto now = monotonic_ns();
-        if (drained) for (const auto& k : candidates) {
-            auto& p = producers.at(k);
-            if (!p.ended) {
-                p.ended = true;
+        for (const auto& k : candidates) {
+            const auto it = producers.find(k);
+            if (it != producers.end() && !it->second.ended) {
+                it->second.ended = true;
                 registry.producer_exited(k, now);
             }
         }
@@ -380,7 +394,9 @@ struct Receiver {
         std::cout << '\n';
         for (const auto& [qk, q] : queues) {
             const auto& [process, instance, device, queue] = qk;
-            const auto& producer = producers.at(process);
+            const auto it = producers.find(process);
+            if (it == producers.end()) continue;
+            const auto& producer = it->second;
             std::cout << "aplicação=" << producer.application << " PID=" << process.first << " início=" << process.second
                       << " instância=" << instance << " dispositivo=" << device << " fila=" << queue
                       << " encerrado=" << producer.ended
@@ -746,6 +762,20 @@ void perflens::frames::Capture::stop_recording() {
     impl_->recorder.stop();
 }
 
+std::vector<std::pair<std::uint32_t, std::uint64_t>> perflens::frames::Capture::monitored_processes() const {
+    std::array<ProcessKey, limit> keys;
+    std::size_t count{};
+    {
+        std::unique_lock lock(impl_->mutex, std::try_to_lock);
+        if (!lock) return {};
+        for (const auto& [key, producer] : impl_->receiver.producers) {
+            if (count == keys.size()) break;
+            if (!producer.ended) keys[count++] = key;
+        }
+    }
+    return {keys.begin(), keys.begin() + count};
+}
+
 perflens::frames::TraceData perflens::frames::Capture::trace(const std::optional<StreamKey>& selection) {
     std::lock_guard lock(impl_->mutex);
     auto& r = impl_->receiver;
@@ -765,18 +795,23 @@ perflens::frames::TraceData perflens::frames::Capture::trace(const std::optional
     data.excluded = r.excluded + r.registry.projections_excluded;
     data.limited = r.registry.events_discarded != 0;
     for (const auto& [key, s] : r.registry.series) {
-        const auto& p = r.producers.at(std::get<0>(key.first));
+        const auto producer = r.producers.find(std::get<0>(key.first));
+        const auto queue = r.queues.find(key.first);
+        if (producer == r.producers.end() || queue == r.queues.end()) {
+            data.limited = true;
+            continue;
+        }
+        const auto& p = producer->second;
         data.streams.push_back({key, p.app_id.empty() ? p.application : p.app_id + " · " + p.application,
             s.first, s.last, s.count, s.covered, s.inactive, s.ended});
+        if (!selection || key != *selection) continue;
+        data.series = s;
+        data.origin = s.first;
+        for (const auto& e : r.registry.events) if (e.stream == key) data.events.push_back(e.details);
+        data.missing = queue->second.missing;
+        data.dropped = queue->second.dropped;
+        data.observations.assign(queue->second.recent.begin(), queue->second.recent.end());
     }
-    if (!selection || !r.registry.series.contains(*selection)) return data;
-    data.series = r.registry.series.at(*selection);
-    data.origin = data.series.first;
-    for (const auto& e : r.registry.events) if (e.stream == *selection) data.events.push_back(e.details);
-    const auto& queue = r.queues.at(selection->first);
-    data.missing = queue.missing;
-    data.dropped = queue.dropped;
-    data.observations.assign(queue.recent.begin(), queue.recent.end());
     return data;
 }
 

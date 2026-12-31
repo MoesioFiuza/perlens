@@ -74,7 +74,7 @@ private:
     double invStart_{};
     double invDuration_{};
     int invKind_{};
-    std::uint64_t invToken_{};
+    bool invPending_{};
     std::future<QVariantMap> invTask_;
     std::shared_ptr<std::atomic_bool> invCancel_;
     void runInvestigation();

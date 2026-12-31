@@ -8,13 +8,13 @@
 
 #include <QObject>
 #include <QString>
+#include <QThreadPool>
 #include <QTimer>
 #include <QVariantList>
 #include <QVariantMap>
 #include <atomic>
+#include <memory>
 #include <mutex>
-#include <optional>
-#include <thread>
 
 class SessionController final : public QObject {
     Q_OBJECT
@@ -46,6 +46,7 @@ class SessionController final : public QObject {
 
 public:
     explicit SessionController(bool demonstration, QObject* parent = nullptr);
+    ~SessionController() override;
 
     perflens::sessions::Recorder* recorder() { return &recorder_; }
     [[nodiscard]] const perflens::sessions::Recorder* recorder() const { return &recorder_; }
@@ -59,6 +60,11 @@ public:
                 const std::vector<perflens::temporal::TemporalEvent>& events,
                 const perflens::platform::linuxos::SystemIdentity& identity, int interval_ms,
                 std::string_view lua_manifest);
+    void onSharedTick(std::shared_ptr<const perflens::core::TelemetrySnapshot> snapshot,
+                      const std::vector<perflens::diagnostics::DiagnosticRecord>& diagnostics,
+                      const std::vector<perflens::temporal::TemporalEvent>& events,
+                      const perflens::platform::linuxos::SystemIdentity& identity, int interval_ms,
+                      std::string_view lua_manifest);
 
     [[nodiscard]] QString recorderState() const;
     [[nodiscard]] QString sessionName() const;
@@ -110,7 +116,8 @@ public:
     Q_INVOKABLE bool exportFrameCompare(const QString& path, const QString& format, bool overwrite);
     Q_INVOKABLE bool exportCsv(const QString& id, const QString& path, bool overwrite);
     Q_INVOKABLE bool exportJson(const QString& id, const QString& path, bool overwrite);
-    void persistDerived(const QVariantList& samples, const QString& scriptId, const QString& scriptHash);
+    void persistDerived(const QVariantList& samples, const QString& scriptId, const QString& scriptHash,
+                        const perflens::sessions::Recorder::RecordingPoint& point);
 
 signals:
     void recordingChanged();
@@ -123,7 +130,7 @@ private:
     void tickReplay();
     void loadReplayWindow();
     void syncClock();
-    void applyPendingCompare();
+    void cancelFrameCompare();
     static QVariantMap summaryToVariant(const perflens::sessions::SessionSummary& s);
     static QVariantMap frameCompareToVariant(const perflens::sessions::FrameCompareResult& r);
 
@@ -133,7 +140,7 @@ private:
     std::unique_ptr<perflens::frames::Capture> frame_capture_;
 #endif
     std::mutex tick_mutex_;
-    std::optional<perflens::core::TelemetrySnapshot> last_snapshot_;
+    std::shared_ptr<const perflens::core::TelemetrySnapshot> last_snapshot_;
     perflens::platform::linuxos::SystemIdentity identity_{};
     int interval_ms_{1000};
     std::string lua_manifest_;
@@ -155,11 +162,9 @@ private:
     QVariantList replay_events_;
     QVariantMap compare_;
     bool compare_busy_{false};
-    std::atomic<std::uint64_t> compare_gen_{0};
-    std::mutex compare_mutex_;
-    std::optional<perflens::sessions::FrameCompareResult> compare_pending_;
-    std::optional<perflens::sessions::FrameCompareResult> last_frame_compare_;
-    std::uint64_t compare_pending_gen_{0};
+    QThreadPool compare_worker_;
+    std::shared_ptr<std::atomic<bool>> compare_cancel_;
+    std::shared_ptr<const perflens::sessions::FrameCompareResult> last_frame_compare_;
     QString compare_a_;
     QString compare_b_;
     QString compare_stream_a_;

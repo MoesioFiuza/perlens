@@ -6,7 +6,7 @@ Tipos em `src/core/telemetry`. O núcleo não importa Qt.
 
 `Available`, `Unavailable`, `Unsupported`, `PermissionDenied`, `Stale`, `Error`.
 
-Se uma métrica exigir privilégios, o estado previsto é `PermissionDenied` com motivo textual. Este ciclo não tenta contornar restrições.
+Se uma métrica exigir privilégios, o estado previsto é `PermissionDenied` com motivo textual.
 
 ## MetricSample
 
@@ -20,6 +20,13 @@ Se uma métrica exigir privilégios, o estado previsto é `PermissionDenied` com
 | `source` | Origem (`collector.cpu`, `demo`) |
 | `status` | `MetricStatus` |
 | `unavailable_reason` | Texto quando não há valor |
+| `freshness` | `Fresh`, `Reused` ou `Stale`. Reutilizar uma leitura preserva seu instante original. |
+
+## Análise temporal
+
+Só leituras novas, disponíveis e finitas entram nos cálculos. O diagnóstico ao vivo usa os últimos 60 s, independentemente da seleção e do cursor. O histórico em memória retém até 900 s, com limites de 9.001 pontos por série e 32 séries por armazenamento.
+
+Cobertura é a duração dos intervalos contínuos dividida pela duração da janela. Na correlação, a frequência é dada em pares por segundo e o alinhamento é a fração de observações da série mais lenta que encontrou par. A tolerância não excede metade da cadência mediana da série mais rápida. Lacunas ou passos irregulares impedem a estimativa de defasagem.
 
 ## MetricDescriptor
 

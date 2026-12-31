@@ -1,4 +1,5 @@
 #include "ProcessCollector.hpp"
+#include "ProcStat.hpp"
 
 #include "platform/linux/Parse.hpp"
 #include "platform/linux/ReadFile.hpp"
@@ -14,7 +15,7 @@ namespace linuxos = perflens::platform::linuxos;
 
 namespace {
 
-constexpr int kProcessBudget = 400;
+constexpr std::size_t kProcessBudget = 400;
 
 std::string uid_name(std::int32_t uid) {
     passwd pwd{};
@@ -26,187 +27,188 @@ std::string uid_name(std::int32_t uid) {
     return std::to_string(uid);
 }
 
-bool parse_stat(const std::string& text, core::ProcessRecord& record, std::uint64_t& cpu_time) {
-    const auto open = text.find('(');
-    const auto close = text.rfind(')');
-    if (open == std::string::npos || close == std::string::npos || close <= open) {
+} // namespace
+
+bool ProcessCollector::set_monitored_processes(std::vector<Identity> monitored) {
+    std::erase_if(monitored, [](const Identity& key) { return key.first == 0; });
+    std::ranges::sort(monitored);
+    monitored.erase(std::unique(monitored.begin(), monitored.end()), monitored.end());
+    if (monitored_ == monitored) {
         return false;
     }
-    record.pid = static_cast<std::int32_t>(linuxos::parse_i64(text.substr(0, open)).value_or(0));
-    record.name = text.substr(open + 1, close - open - 1);
-    const auto rest = std::string_view(text).substr(close + 1);
-    auto token = [&](std::size_t index) { return linuxos::parse_u64_token(rest, index); };
-    if (!rest.empty()) {
-        const auto trimmed = linuxos::trim(rest);
-        if (!trimmed.empty()) {
-            record.state = std::string(1, trimmed.front());
-        }
-    }
-    // Campos 0-based após o comm: 1 ppid, 8 minflt, 10 majflt, 12 utime, 13 stime,
-    // 17 num_threads, 19 starttime, 21 rss.
-    record.ppid = static_cast<std::int32_t>(token(1).value_or(0));
-    record.minflt = token(8).value_or(0);
-    record.majflt = token(10).value_or(0);
-    cpu_time = token(12).value_or(0) + token(13).value_or(0);
-    record.threads = static_cast<int>(token(17).value_or(0));
-    record.starttime = token(19).value_or(0);
-    const auto rss_pages = token(21).value_or(0);
-    record.memory_bytes = static_cast<double>(rss_pages);
-    return record.pid > 0;
+    monitored_ = std::move(monitored);
+    return true;
 }
 
-} // namespace
+std::vector<std::uint32_t> ProcessCollector::select_pids() {
+    std::vector<std::uint32_t> selected, candidates;
+    selected.reserve(kProcessBudget);
+    for (const auto& name : linuxos::list_directory("/proc")) {
+        const auto pid = proc::integer<std::uint32_t>(name);
+        if (!pid || *pid == 0) {
+            continue;
+        }
+        if (std::ranges::binary_search(monitored_, *pid, {}, &Identity::first)) {
+            selected.push_back(*pid);
+            if (selected.size() == kProcessBudget) {
+                return selected;
+            }
+        } else {
+            candidates.push_back(*pid);
+        }
+    }
+    const auto remaining = kProcessBudget - selected.size();
+    if (candidates.size() <= remaining) {
+        selected.insert(selected.end(), candidates.begin(), candidates.end());
+        cursor_ = 0;
+    } else {
+        // Spread adjacent PIDs across the window; retain overlap for CPU deltas.
+        std::ranges::sort(candidates, {}, [](std::uint32_t pid) { return pid * 2654435761u; });
+        for (std::size_t i = 0; i < remaining; ++i) {
+            selected.push_back(candidates[(cursor_ + i) % candidates.size()]);
+        }
+        cursor_ = (cursor_ + std::max<std::size_t>(1, remaining / 4)) % candidates.size();
+    }
+    return selected;
+}
+
+ProcessCollector::Metadata ProcessCollector::read_metadata(const std::string& base,
+                                                          std::chrono::steady_clock::time_point now) {
+    Metadata data;
+    data.ts = now;
+    if (const auto status = linuxos::read_file(base + "status", 8192)) {
+        data.uid = proc::counter<std::int32_t>(*status, "Uid:").value_or(-1);
+        data.voluntary_switches = proc::counter<std::int64_t>(*status, "voluntary_ctxt_switches:").value_or(-1);
+        data.involuntary_switches = proc::counter<std::int64_t>(*status, "nonvoluntary_ctxt_switches:").value_or(-1);
+        if (data.uid >= 0) {
+            auto [entry, inserted] = uid_names_.try_emplace(data.uid);
+            if (inserted) {
+                entry->second = uid_name(data.uid);
+            }
+            data.user = entry->second;
+        }
+    } else {
+        ++read_failures_;
+    }
+    if (const auto cg = linuxos::read_file(base + "cgroup", 4096)) {
+        auto line = linuxos::trim(*cg);
+        line = line.substr(0, line.find('\n'));
+        const auto slash = line.rfind('/');
+        if (slash != line.npos) {
+            data.cgroup = line.substr(slash);
+        }
+    } else {
+        ++read_failures_;
+    }
+    if (const auto io = linuxos::read_file(base + "io", 4096)) {
+        if (const auto bytes = proc::counter(*io, "read_bytes:")) {
+            data.read_bytes = static_cast<double>(*bytes);
+        }
+        if (const auto bytes = proc::counter(*io, "write_bytes:")) {
+            data.write_bytes = static_cast<double>(*bytes);
+        }
+    } else {
+        ++read_failures_;
+    }
+    return data;
+}
 
 void ProcessCollector::collect(core::TelemetrySnapshot& snapshot) {
     read_failures_ = 0;
-    if (clk_tck_ <= 0) {
-        clk_tck_ = ::sysconf(_SC_CLK_TCK);
-        if (clk_tck_ <= 0) {
-            clk_tck_ = 100;
+    const auto now = snapshot.monotonic_ts;
+    const auto hz = static_cast<double>(proc::ticks_per_second());
+    static const long page_size = ::sysconf(_SC_PAGESIZE);
+    std::optional<double> uptime;
+    if (const auto* sample = core::find_sample(snapshot, "system.uptime_seconds")) {
+        if (sample->has_value()) {
+            uptime = sample->value;
         }
+    } else if (const auto text = linuxos::read_file("/proc/uptime", 64)) {
+        uptime = linuxos::parse_f64(*text);
+    } else {
+        ++read_failures_;
     }
-    if (page_size_ <= 0) {
-        page_size_ = ::sysconf(_SC_PAGESIZE);
-        if (page_size_ <= 0) {
-            page_size_ = 4096;
-        }
+    const auto pids = select_pids();
+    if (pids.empty()) {
+        ++read_failures_;
     }
-
-    double uptime = 0;
-    if (const auto text = linuxos::read_file("/proc/uptime", 64)) {
-        uptime = linuxos::parse_f64(*text).value_or(0);
-    }
-
-    const auto names = linuxos::list_directory("/proc");
-    std::vector<int> pids;
-    pids.reserve(256);
-    for (const auto& name : names) {
-        if (name.empty() || name[0] < '1' || name[0] > '9') {
+    decltype(previous_) next;
+    next.reserve(pids.size());
+    snapshot.processes.reserve(pids.size());
+    for (const auto pid : pids) {
+        const auto base = "/proc/" + std::to_string(pid) + "/";
+        const auto text = linuxos::read_file(base + "stat", 4096);
+        const auto stat = text ? proc::parse_stat(*text) : std::nullopt;
+        if (!stat || static_cast<std::uint32_t>(stat->pid) != pid) {
+            ++read_failures_;
             continue;
         }
-        if (const auto pid = linuxos::parse_i64(name)) {
-            pids.push_back(static_cast<int>(*pid));
-        }
-        if (static_cast<int>(pids.size()) >= kProcessBudget) {
-            break;
-        }
-    }
-
-    std::unordered_map<Key, Prev, KeyHash> next;
-    next.reserve(pids.size());
-    const auto now = snapshot.monotonic_ts;
-
-    for (int pid : pids) {
-        const auto path = "/proc/" + std::to_string(pid) + "/stat";
-        const auto text = linuxos::read_file(path, 4096);
-        if (!text) {
-            continue; // processo encerrado durante a leitura
+        if (std::ranges::binary_search(monitored_, pid, {}, &Identity::first)
+            && !std::ranges::binary_search(monitored_, Identity{pid, stat->starttime})) {
+            continue; // Never substitute another incarnation of a monitored PID.
         }
         core::ProcessRecord record;
-        std::uint64_t cpu_time = 0;
-        if (!parse_stat(*text, record, cpu_time)) {
-            continue;
+        record.pid = stat->pid;
+        record.name = stat->name;
+        record.starttime = stat->starttime;
+        const auto& fields = stat->fields;
+        record.state = fields[0];
+        record.ppid = proc::integer<std::int32_t>(fields[1]).value_or(-1);
+        if (const auto faults = proc::integer<std::uint64_t>(fields[7])) {
+            record.minflt = *faults;
+            record.minflt_available = true;
         }
-        record.memory_bytes *= static_cast<double>(page_size_);
-        record.cpu_time_seconds = static_cast<double>(cpu_time) / static_cast<double>(clk_tck_);
-        if (uptime > 0 && record.starttime > 0) {
-            record.elapsed_seconds = std::max(0.0, uptime - static_cast<double>(record.starttime) / static_cast<double>(clk_tck_));
+        if (const auto faults = proc::integer<std::uint64_t>(fields[9])) {
+            record.majflt = *faults;
+            record.majflt_available = true;
         }
-        const Key key{record.pid, record.starttime};
-        Identity ident;
-        const auto cached = identity_.find(key);
-        const bool refresh_aux = cached == identity_.end() || (tick_ % 5 == 0);
-        if (!refresh_aux && cached != identity_.end()) {
-            ident = cached->second;
-            record.uid = ident.uid;
-            record.user = ident.user;
-            record.cgroup = ident.cgroup;
-            record.io_available = ident.io_available;
-            record.read_bytes = ident.read_bytes;
-            record.write_bytes = ident.write_bytes;
-            record.voluntary_switches = ident.voluntary_switches;
-            record.involuntary_switches = ident.involuntary_switches;
-        } else {
-            const auto proc = "/proc/" + std::to_string(pid) + "/";
-            if (const auto status = linuxos::read_file(proc + "status", 8192)) {
-                const auto uid_pos = status->find("Uid:");
-                if (uid_pos != std::string::npos) {
-                    record.uid = static_cast<std::int32_t>(
-                        linuxos::parse_u64_token(status->substr(uid_pos + 4), 0).value_or(0));
-                }
-                const auto vol = status->find("voluntary_ctxt_switches:");
-                if (vol != std::string::npos) {
-                    record.voluntary_switches =
-                        static_cast<std::int64_t>(linuxos::parse_u64(status->substr(vol + 24)).value_or(0));
-                }
-                const auto nvol = status->find("nonvoluntary_ctxt_switches:");
-                if (nvol != std::string::npos) {
-                    record.involuntary_switches =
-                        static_cast<std::int64_t>(linuxos::parse_u64(status->substr(nvol + 27)).value_or(0));
-                }
-            }
-            auto un = uid_names_.find(record.uid);
-            if (un == uid_names_.end()) {
-                un = uid_names_.emplace(record.uid, uid_name(record.uid)).first;
-            }
-            record.user = un->second;
-            if (const auto cg = linuxos::read_file(proc + "cgroup", 4096)) {
-                auto line = linuxos::trim(*cg);
-                const auto nl = line.find('\n');
-                if (nl != std::string_view::npos) {
-                    line = line.substr(0, nl);
-                }
-                const auto slash = line.rfind('/');
-                record.cgroup = std::string(slash == std::string_view::npos ? line : line.substr(slash));
-            }
-            if (const auto io = linuxos::read_file(proc + "io", 4096)) {
-                const auto rpos = io->find("read_bytes:");
-                const auto wpos = io->find("write_bytes:");
-                std::uint64_t read_bytes = 0;
-                std::uint64_t write_bytes = 0;
-                if (rpos != std::string::npos) {
-                    read_bytes = linuxos::parse_u64(io->substr(rpos + 11)).value_or(0);
-                }
-                if (wpos != std::string::npos) {
-                    write_bytes = linuxos::parse_u64(io->substr(wpos + 12)).value_or(0);
-                }
-                record.io_available = true;
-                record.read_bytes = static_cast<double>(read_bytes);
-                record.write_bytes = static_cast<double>(write_bytes);
-            }
-            ident.uid = record.uid;
-            ident.user = record.user;
-            ident.cgroup = record.cgroup;
-            ident.io_available = record.io_available;
-            ident.read_bytes = record.read_bytes;
-            ident.write_bytes = record.write_bytes;
-            ident.voluntary_switches = record.voluntary_switches;
-            ident.involuntary_switches = record.involuntary_switches;
+        record.threads = proc::integer<int>(fields[17]).value_or(-1);
+        if (const auto pages = proc::integer<std::uint64_t>(fields[21]); pages && page_size > 0) {
+            record.memory_bytes = static_cast<double>(*pages) * static_cast<double>(page_size);
         }
-        std::uint64_t read_bytes = static_cast<std::uint64_t>(record.read_bytes);
-        std::uint64_t write_bytes = static_cast<std::uint64_t>(record.write_bytes);
-        const auto prev = previous_.find(key);
-        if (prev != previous_.end()) {
-            const auto dt = std::chrono::duration<double>(now - prev->second.ts).count();
-            if (dt > 0.0 && cpu_time >= prev->second.cpu_time) {
-                const double delta_ticks = static_cast<double>(cpu_time - prev->second.cpu_time);
-                record.cpu_percent = 100.0 * delta_ticks / (static_cast<double>(clk_tck_) * dt);
+        if (hz > 0 && stat->ticks) {
+            record.cpu_time_seconds = static_cast<double>(*stat->ticks) / hz;
+        }
+        if (hz > 0 && uptime) {
+            const auto elapsed = *uptime - static_cast<double>(record.starttime) / hz;
+            if (elapsed >= 0) {
+                record.elapsed_seconds = elapsed;
             }
         }
+
+        const auto prev = previous_.find(pid);
+        const bool same = prev != previous_.end() && prev->second.starttime == record.starttime;
+        const linuxos::CounterSample cpu{stat->ticks.value_or(0), now, stat->ticks.has_value()};
+        if (same) {
+            if (const auto percent = proc::cpu_percent(prev->second.cpu, cpu)) {
+                record.cpu_percent = *percent;
+                record.cpu_available = true;
+            }
+        }
+        record.metadata_reused = same && now - prev->second.metadata.ts < std::chrono::seconds{10};
+        auto metadata = record.metadata_reused ? std::move(prev->second.metadata) : read_metadata(base, now);
+        if (!record.metadata_reused) {
+            // A PID may have been recycled while reading the auxiliary files.
+            const auto check = linuxos::read_file(base + "stat", 4096);
+            const auto verified = check ? proc::parse_stat(*check) : std::nullopt;
+            if (!verified || verified->pid != record.pid || verified->starttime != record.starttime) {
+                ++read_failures_;
+                continue;
+            }
+        }
+        record.uid = metadata.uid;
+        record.user = metadata.user;
+        record.cgroup = metadata.cgroup;
+        record.read_bytes = metadata.read_bytes;
+        record.write_bytes = metadata.write_bytes;
+        record.io_available = metadata.read_bytes >= 0 && metadata.write_bytes >= 0;
+        record.voluntary_switches = metadata.voluntary_switches;
+        record.involuntary_switches = metadata.involuntary_switches;
         record.status = core::MetricStatus::Available;
-        next[key] = Prev{cpu_time, read_bytes, write_bytes, now};
-        identity_.insert_or_assign(key, std::move(ident));
+        next.emplace(pid, Prev{record.starttime, cpu, std::move(metadata)});
         snapshot.processes.push_back(std::move(record));
     }
     previous_ = std::move(next);
-    for (auto it = identity_.begin(); it != identity_.end();) {
-        if (previous_.find(it->first) == previous_.end()) {
-            it = identity_.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    ++tick_;
 }
 
 } // namespace perflens::collectors

@@ -979,7 +979,11 @@ Rectangle {
                                                 c.fillRect(x - 0.5, ypos(Math.min(top, p.max)), 1,
                                                            Math.max(1, ypos(Math.max(bot, p.min)) - ypos(Math.min(top, p.max))))
                                             }
-                                            if (connected) c.lineTo(x, y); else c.moveTo(x, y)
+                                            if (connected) c.lineTo(x, y)
+                                            else {
+                                                c.moveTo(x, y)
+                                                c.fillRect(x - 1, y - 1, 2, 2)
+                                            }
                                             connected = true
                                         }
                                     }

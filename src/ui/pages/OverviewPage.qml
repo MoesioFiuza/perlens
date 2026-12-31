@@ -11,25 +11,8 @@ ColumnLayout {
     readonly property var ram: telemetry.metrics["memory.used_ratio"] || {}
     readonly property var vram: telemetry.metrics["vram.used_ratio"] || {}
 
-    Rectangle {
-        visible: telemetry.demonstration
-        Layout.fillWidth: true
-        Layout.preferredHeight: 28
-        color: Theme.surface
-        border.color: Theme.accent
-        Text {
-            anchors.centerIn: parent
-            text: I18n.demonstration
-            color: Theme.accent
-            font.family: Theme.fontMono
-            font.pixelSize: Theme.meta
-            font.letterSpacing: 1.2
-        }
-    }
-
     Text {
         text: telemetry.hostname + "  ·  " + telemetry.kernel + "  ·  " + telemetry.uptime
-              + "  ·  " + telemetry.intervalMs + " ms"
         color: Theme.textSecondary
         font.family: Theme.fontMono
         font.pixelSize: 11
@@ -120,6 +103,7 @@ ColumnLayout {
             valuesTop: telemetry.series["storage.read_bytes_per_s"] || []
             valuesBottom: telemetry.series["storage.write_bytes_per_s"] || []
             times: telemetry.seriesTimes["storage.read_bytes_per_s"] || []
+            timesBottom: telemetry.seriesTimes["storage.write_bytes_per_s"] || []
             available: !!(telemetry.metrics["storage.read_bytes_per_s"] && telemetry.metrics["storage.read_bytes_per_s"].available)
             emptyReason: (telemetry.metrics["storage.read_bytes_per_s"] && telemetry.metrics["storage.read_bytes_per_s"].reason) || I18n.unavailable
         }
@@ -134,7 +118,8 @@ ColumnLayout {
             valuesTop: telemetry.series["network.rx_bytes_per_s"] || []
             valuesBottom: telemetry.series["network.tx_bytes_per_s"] || []
             times: telemetry.seriesTimes["network.rx_bytes_per_s"] || []
-            available: !!(telemetry.metrics["network.rx_bytes_per_s"] && telemetry.metrics["network.tx_bytes_per_s"].available)
+            timesBottom: telemetry.seriesTimes["network.tx_bytes_per_s"] || []
+            available: !!(telemetry.metrics["network.rx_bytes_per_s"] && telemetry.metrics["network.rx_bytes_per_s"].available)
             emptyReason: (telemetry.metrics["network.rx_bytes_per_s"] && telemetry.metrics["network.rx_bytes_per_s"].reason) || I18n.unavailable
         }
     }

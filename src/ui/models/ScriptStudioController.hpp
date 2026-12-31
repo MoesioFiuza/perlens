@@ -4,12 +4,16 @@
 #include "scripting/ScriptStore.hpp"
 #include "scripting/WorkerHost.hpp"
 
+#include <QHash>
 #include <QObject>
+#include <QPointer>
 #include <QString>
+#include <QThread>
 #include <QTimer>
 #include <QUrl>
 #include <QVariantList>
 #include <QVariantMap>
+#include <stop_token>
 
 class TelemetryController;
 class SessionController;
@@ -45,6 +49,7 @@ class ScriptStudioController final : public QObject {
 
 public:
     explicit ScriptStudioController(QObject* parent = nullptr);
+    ~ScriptStudioController() override;
 
     void setTelemetry(TelemetryController* telemetry);
     void setSessions(SessionController* sessions);
@@ -72,13 +77,13 @@ public:
     [[nodiscard]] QVariantList completions() const { return completions_; }
     [[nodiscard]] QVariantList derivedMetrics() const { return derived_; }
     [[nodiscard]] QVariantList customDiagnostics() const { return custom_diags_; }
-    [[nodiscard]] bool integrateDiagnostics() const { return integrate_diags_; }
+    [[nodiscard]] bool integrateDiagnostics() const { return integrate_diags_ && !historical(); }
     void setIntegrateDiagnostics(bool on);
     [[nodiscard]] bool persistDerived() const { return persist_derived_; }
     void setPersistDerived(bool on);
     [[nodiscard]] bool importAuthorized() const { return store_.import_authorized(); }
-    [[nodiscard]] bool isolationOk() const { return host_.isolation_ok(); }
-    [[nodiscard]] QString isolationDetail() const { return QString::fromStdString(host_.isolation_detail()); }
+    [[nodiscard]] bool isolationOk() const { return runtime_.value(QStringLiteral("isolationOk")).toBool(); }
+    [[nodiscard]] QString isolationDetail() const { return runtime_.value(QStringLiteral("isolation")).toString(); }
     [[nodiscard]] bool editorFollowTheme() const { return editor_follow_theme_; }
     void setEditorFollowTheme(bool on);
 
@@ -104,9 +109,9 @@ public:
     Q_INVOKABLE bool importFromUrl(const QUrl& url);
     Q_INVOKABLE bool exportToUrl(const QUrl& url);
     [[nodiscard]] bool evalBusy() const { return eval_busy_; }
-    [[nodiscard]] bool breakerTripped() const { return breaker_tripped_; }
+    [[nodiscard]] bool breakerTripped() const { return failures_.value(current_id_) >= 3; }
     [[nodiscard]] QString pendingSelect() const { return pending_select_; }
-    [[nodiscard]] QString workerPath() const { return QString::fromStdString(host_.binary()); }
+    [[nodiscard]] QString workerPath() const { return worker_path_; }
 
 signals:
     void openChanged();
@@ -118,10 +123,14 @@ signals:
     void resultsChanged();
 
 private:
+    struct Job;
+    struct Worker;
     void rebuildLibrary();
     void log(const QString& kind, const QString& text);
-    perflens::scripting::IpcRequest packRequest(const QString& op) const;
-    void applyResponse(const perflens::scripting::IpcResponse& res, const QString& op, const QString& executedCode);
+    [[nodiscard]] bool historical() const;
+    void invalidateResults();
+    void dispatch(const QString& op, const QString& script, const QString& code);
+    void applyResponse(const Job& job);
     void tickPeriodic();
     void updateRuntime();
 
@@ -132,8 +141,11 @@ private:
     bool persist_derived_{false};
     bool editor_follow_theme_{false};
     bool eval_busy_{false};
-    bool breaker_tripped_{false};
-    int consecutive_fail_{0};
+    bool manual_busy_{false};
+    QHash<QString, int> failures_;
+    std::size_t periodic_index_{0};
+    std::uint64_t sequence_{0};
+    QString worker_path_;
     QString current_id_;
     QString pending_select_;
     QString source_;
@@ -148,8 +160,10 @@ private:
     QVariantList derived_;
     QVariantList custom_diags_;
     perflens::scripting::ScriptStore store_;
-    perflens::scripting::WorkerHost host_;
-    TelemetryController* telemetry_{nullptr};
-    SessionController* sessions_{nullptr};
+    QPointer<TelemetryController> telemetry_;
+    QPointer<SessionController> sessions_;
+    QThread worker_thread_;
+    Worker* worker_;
+    std::stop_source cancellation_;
     QTimer periodic_;
 };

@@ -203,7 +203,8 @@ struct FrameCompareResult {
 [[nodiscard]] std::vector<EnvFact> comparison_facts(const FrameSideStats& side);
 [[nodiscard]] std::vector<double> frametime_cdf_axis();
 [[nodiscard]] FrameCompareResult compare_frame_sessions(const SessionStore& store,
-                                                        const FrameCompareRequest& req);
+                                                        const FrameCompareRequest& req,
+                                                        const std::atomic<bool>* cancel = nullptr);
 [[nodiscard]] FrameCompareResult demo_frame_compare(std::string_view scene);
 [[nodiscard]] std::string frame_compare_json(const FrameCompareResult& r);
 [[nodiscard]] std::string frame_compare_csv(const FrameCompareResult& r);

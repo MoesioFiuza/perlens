@@ -159,7 +159,7 @@ int DiagnosticEngine::l_stats(lua_State* L) {
     auto* f = frame(L);
     const auto id = luaL_checkstring(L, 1 + self_off(L));
     const temporal::SeriesStats* found = nullptr;
-    for (const auto& st : f->engine->evidence().stats) {
+    for (const auto& st : f->engine->live_evidence().stats) {
         if (st.metric_id == id) {
             found = &st;
             break;
@@ -174,6 +174,7 @@ int DiagnosticEngine::l_stats(lua_State* L) {
     lua_setfield(L, -2, "n");
     lua_pushboolean(L, found->sufficient ? 1 : 0);
     lua_setfield(L, -2, "sufficient");
+    if (!found->sufficient) return 1;
     lua_pushnumber(L, found->mean);
     lua_setfield(L, -2, "mean");
     lua_pushnumber(L, found->median);
@@ -184,7 +185,7 @@ int DiagnosticEngine::l_stats(lua_State* L) {
     lua_setfield(L, -2, "min");
     lua_pushnumber(L, found->ewma);
     lua_setfield(L, -2, "ewma");
-    lua_pushnumber(L, found->slope_per_s);
+    if (found->trend_valid) lua_pushnumber(L, found->slope_per_s); else lua_pushnil(L);
     lua_setfield(L, -2, "slope");
     lua_pushboolean(L, found->p95_valid ? 1 : 0);
     lua_setfield(L, -2, "p95_valid");
@@ -204,7 +205,8 @@ int DiagnosticEngine::l_events(lua_State* L) {
     const char* metric = luaL_optstring(L, 1 + self_off(L), nullptr);
     lua_newtable(L);
     int i = 1;
-    for (const auto& ev : f->engine->events()) {
+    for (const auto& ev : f->engine->live_evidence().events) {
+        if (ev.insufficient) continue;
         if (metric != nullptr && ev.metric != metric) {
             continue;
         }
@@ -230,16 +232,16 @@ int DiagnosticEngine::l_correlation(lua_State* L) {
     const int o = self_off(L);
     const auto a = luaL_checkstring(L, 1 + o);
     const auto b = luaL_checkstring(L, 2 + o);
-    for (const auto& c : f->engine->evidence().correlations) {
+    for (const auto& c : f->engine->live_evidence().correlations) {
         if (c.metric_a == a && c.metric_b == b) {
             lua_newtable(L);
             lua_pushboolean(L, c.valid ? 1 : 0);
             lua_setfield(L, -2, "valid");
-            lua_pushnumber(L, c.pearson);
+            if (c.valid) lua_pushnumber(L, c.pearson); else lua_pushnil(L);
             lua_setfield(L, -2, "pearson");
-            lua_pushnumber(L, c.spearman);
+            if (c.valid) lua_pushnumber(L, c.spearman); else lua_pushnil(L);
             lua_setfield(L, -2, "spearman");
-            lua_pushinteger(L, c.lag_steps);
+            if (c.valid && c.lag_steps) lua_pushinteger(L, c.lag_steps); else lua_pushnil(L);
             lua_setfield(L, -2, "lag");
             lua_pushinteger(L, static_cast<lua_Integer>(c.pairs));
             lua_setfield(L, -2, "pairs");
@@ -263,7 +265,7 @@ int DiagnosticEngine::l_coverage(lua_State* L) {
     auto* f = frame(L);
     const auto id = luaL_checkstring(L, 1 + self_off(L));
     lua_newtable(L);
-    for (const auto& st : f->engine->evidence().stats) {
+    for (const auto& st : f->engine->live_evidence().stats) {
         if (st.metric_id == id) {
             lua_pushinteger(L, static_cast<lua_Integer>(st.n));
             lua_setfield(L, -2, "n");
@@ -290,23 +292,24 @@ int DiagnosticEngine::l_instrumentation(lua_State* L) {
     lua_setfield(L, -2, "dropped");
     lua_pushboolean(L, f->snapshot->stats.self_cpu_available ? 1 : 0);
     lua_setfield(L, -2, "self_cpu_available");
-    lua_pushnumber(L, f->snapshot->stats.self_cpu_percent);
+    if (f->snapshot->stats.self_cpu_available) lua_pushnumber(L, f->snapshot->stats.self_cpu_percent);
+    else lua_pushnil(L);
     lua_setfield(L, -2, "self_cpu");
     return 1;
 }
 
 int DiagnosticEngine::l_processes(lua_State* L) {
     auto* f = frame(L);
-    auto procs = f->snapshot->processes;
-    std::sort(procs.begin(), procs.end(), [](const auto& a, const auto& b) {
-        return a.cpu_percent > b.cpu_percent;
-    });
+    std::vector<const core::ProcessRecord*> procs;
+    for (const auto& p : f->snapshot->processes)
+        if (p.status == core::MetricStatus::Available && p.cpu_available && !p.reused
+            && std::isfinite(p.cpu_percent)) procs.push_back(&p);
+    std::partial_sort(procs.begin(), procs.begin() + std::min<std::size_t>(8, procs.size()), procs.end(),
+                      [](auto a, auto b) { return a->cpu_percent > b->cpu_percent; });
     lua_newtable(L);
     int i = 1;
-    for (const auto& p : procs) {
-        if (p.status != core::MetricStatus::Available) {
-            continue;
-        }
+    for (const auto* process : procs) {
+        const auto& p = *process;
         lua_newtable(L);
         lua_pushinteger(L, p.pid);
         lua_setfield(L, -2, "pid");
@@ -316,7 +319,7 @@ int DiagnosticEngine::l_processes(lua_State* L) {
         lua_setfield(L, -2, "name");
         lua_pushnumber(L, p.cpu_percent);
         lua_setfield(L, -2, "cpu");
-        lua_pushnumber(L, p.memory_bytes);
+        if (p.memory_bytes >= 0) lua_pushnumber(L, p.memory_bytes); else lua_pushnil(L);
         lua_setfield(L, -2, "memory");
         lua_rawseti(L, -2, i++);
         if (i > 8) {
@@ -331,24 +334,25 @@ int DiagnosticEngine::l_storage(lua_State* L) {
     lua_newtable(L);
     int i = 1;
     for (const auto& d : f->snapshot->storage) {
-        if (d.kind != "disk") {
+        if (d.kind != "disk" || d.status != core::MetricStatus::Available) {
             continue;
         }
         lua_newtable(L);
         lua_pushstring(L, d.id.c_str());
         lua_setfield(L, -2, "id");
-        lua_pushnumber(L, d.read_iops);
-        lua_setfield(L, -2, "read_iops");
-        lua_pushnumber(L, d.write_iops);
-        lua_setfield(L, -2, "write_iops");
-        lua_pushnumber(L, d.queue_depth);
-        lua_setfield(L, -2, "queue_depth");
-        lua_pushnumber(L, d.busy_ratio);
-        lua_setfield(L, -2, "busy_percent");
-        lua_pushnumber(L, d.busy_ratio_raw);
-        lua_setfield(L, -2, "busy_percent_raw");
-        lua_pushnumber(L, d.read_latency_ms);
-        lua_setfield(L, -2, "read_latency_ms");
+        auto field = [&](const char* key, double value) {
+            if (!std::isfinite(value) || value < 0) return;
+            lua_pushnumber(L, value);
+            lua_setfield(L, -2, key);
+        };
+        if (d.queue_depth >= 0 || d.busy_ratio_raw >= 0 || d.busy_ratio >= 0) {
+            field("read_iops", d.read_iops);
+            field("write_iops", d.write_iops);
+        }
+        field("queue_depth", d.queue_depth);
+        field("busy_percent", d.busy_ratio);
+        field("busy_percent_raw", d.busy_ratio_raw);
+        field("read_latency_ms", d.read_latency_ms);
         lua_rawseti(L, -2, i++);
         if (i > 8) {
             break;
@@ -439,7 +443,7 @@ void DiagnosticEngine::upsert(DiagnosticRecord rec, std::int64_t now_ns, int coo
                    < static_cast<std::int64_t>(cooldown_seconds) * 1'000'000'000LL) {
             return;
         }
-        rec.start_ns = existing.start_ns;
+        if (existing.active) rec.start_ns = existing.start_ns;
         existing = rec;
         existing.active = true;
         existing.life = DiagnosticLife::Active;
@@ -621,12 +625,33 @@ void DiagnosticEngine::evaluate(const core::TelemetrySnapshot& snapshot,
             continue;
         }
         bool ready = true;
+        bool reused = false;
         for (const auto& id : rule.meta.required_metrics) {
             const auto* sample = core::find_sample(snapshot, id);
-            if (sample == nullptr || !sample->ingestible()) {
+            if (sample && sample->freshness == core::ObservationFreshness::Reused && sample->has_value()) {
+                reused = true;
+                continue;
+            }
+            if (!sample || !sample->ingestible() || sample->monotonic_ts > snapshot.monotonic_ts) {
                 ready = false;
                 break;
             }
+            if (rule.meta.min_observations > 0) {
+                const auto& stats = engine.live_evidence().stats;
+                const auto st = std::ranges::find(stats, id, &temporal::SeriesStats::metric_id);
+                if (st == stats.end() || static_cast<int>(st->n) < rule.meta.min_observations) {
+                    ready = false;
+                    break;
+                }
+            }
+        }
+        if (rule.meta.id == "process.contention" && ready) {
+            reused |= !snapshot.processes.empty() && std::ranges::all_of(snapshot.processes,
+                [](const auto& p) { return p.reused; });
+            ready = reused || std::ranges::any_of(snapshot.processes, [](const auto& p) {
+                return !p.reused && p.cpu_available && std::isfinite(p.cpu_percent)
+                    && p.status == core::MetricStatus::Available;
+            });
         }
         if (!ready) {
             for (auto& rec : records_) {
@@ -639,23 +664,12 @@ void DiagnosticEngine::evaluate(const core::TelemetrySnapshot& snapshot,
             stats_.rules.push_back(timing);
             continue;
         }
-        if (rule.meta.min_observations > 0 && !rule.meta.required_metrics.empty()) {
-            bool covered = false;
-            for (const auto& st : engine.evidence().stats) {
-                if (st.metric_id == rule.meta.required_metrics.front()
-                    && static_cast<int>(st.n) >= rule.meta.min_observations) {
-                    covered = true;
-                    break;
-                }
-            }
-            if (!covered) {
-                stats_.rules.push_back(timing);
-                continue;
-            }
+        if (reused) {
+            stats_.rules.push_back(timing);
+            continue;
         }
         const auto start = std::chrono::steady_clock::now();
         timing.ran = true;
-        ran.push_back(rule.meta.id);
         if (!run_rule(rule, snapshot, engine, now_ns, seen)) {
             timing.failed = true;
             timing.error = rule.lua->last_error();
@@ -667,6 +681,7 @@ void DiagnosticEngine::evaluate(const core::TelemetrySnapshot& snapshot,
                 ++stats_.disabled;
             }
         } else {
+            ran.push_back(rule.meta.id);
             rule.consecutive_failures = 0;
             rule.next_due_ns = now_ns + static_cast<std::int64_t>(rule.meta.interval_seconds) * 1'000'000'000LL;
         }

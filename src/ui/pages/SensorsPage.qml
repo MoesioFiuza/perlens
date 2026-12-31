@@ -1,40 +1,53 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Layouts
 import PerfLens
 import "../Format.js" as Format
 
 PageScaffold {
+    id: page
     indexLabel: "08"
     title: I18n.sensors
+    readonly property var groups: Format.groupSensors(telemetry.sensors)
 
     PanelBody {
         anchors.fill: parent
 
         Repeater {
-            model: Format.groupSensors(telemetry.sensors)
-            ColumnLayout {
+            model: page.groups.length
+            GeometricFrame {
+                id: device
+                required property int index
+                readonly property var group: page.groups[index] || ({title: "", items: []})
                 Layout.fillWidth: true
-                spacing: Theme.space8
-                Text {
-                    text: modelData.id
-                    color: Theme.text
-                    font.family: Theme.fontMono
-                    font.pixelSize: Theme.meta
-                    font.letterSpacing: 1.2
-                    font.capitalization: Font.AllUppercase
-                }
-                Flow {
-                    Layout.fillWidth: true
+                Layout.maximumWidth: 1180
+                Layout.alignment: Qt.AlignLeft
+                ColumnLayout {
+                    width: parent.width
                     spacing: Theme.space8
-                    Repeater {
-                        model: modelData.items
-                        SensorIndicator {
-                            width: 240
-                            label: (modelData.label || "") + (modelData.hwmon ? " · " + modelData.hwmon : "")
-                            display: modelData.display
-                            unit: modelData.unit
-                            available: modelData.available
-                            reason: modelData.reason
+                    Text {
+                        text: device.group.title
+                        color: Theme.text
+                        font.family: Theme.fontDisplay
+                        font.pixelSize: Theme.subtitle
+                        font.capitalization: Font.AllUppercase
+                        font.weight: Font.DemiBold
+                    }
+                    GridLayout {
+                        Layout.fillWidth: true
+                        columns: width >= 920 ? 3 : width >= 612 ? 2 : 1
+                        columnSpacing: Theme.space24
+                        rowSpacing: Theme.space12
+                        Repeater {
+                            model: device.group.items.length
+                            SensorIndicator {
+                                required property int index
+                                Layout.fillWidth: true
+                                Layout.preferredWidth: 300
+                                Layout.maximumWidth: 470
+                                Layout.alignment: Qt.AlignBottom | Qt.AlignLeft
+                                sensor: device.group.items[index] || ({})
+                            }
                         }
                     }
                 }
@@ -45,7 +58,8 @@ PageScaffold {
             visible: telemetry.sensors.length === 0
             Layout.fillWidth: true
             Layout.preferredHeight: 88
-            title: I18n.emptySensors
+            title: telemetry.collectionPaused ? I18n.collectionPaused
+                   : telemetry.collectionState === "idle" ? I18n.waitingSample : I18n.emptySensors
         }
 
         DiagnosticNotes { categoryFilter: "sensors" }

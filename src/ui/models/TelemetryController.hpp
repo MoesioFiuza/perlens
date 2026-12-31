@@ -16,6 +16,7 @@ class SessionController;
 #include <QVariantList>
 #include <QVariantMap>
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <optional>
 
@@ -77,7 +78,12 @@ public:
     void setSessions(SessionController* sessions);
     Q_INVOKABLE void setVisiblePanel(int panel);
     [[nodiscard]] std::vector<std::pair<std::int64_t, double>> copyHistory(const std::string& id) const;
+    [[nodiscard]] std::vector<perflens::temporal::SamplePoint> copyHistory(
+        const std::string& id, std::int64_t from, std::int64_t to) const;
     [[nodiscard]] std::vector<perflens::core::ProcessRecord> copyProcesses() const;
+    using LiveContext = std::pair<std::shared_ptr<const perflens::core::TelemetrySnapshot>,
+                                  std::shared_ptr<const perflens::temporal::EvidencePack>>;
+    [[nodiscard]] LiveContext liveContext() const { return live_; }
 
     [[nodiscard]] bool demonstration() const { return demonstration_; }
     [[nodiscard]] QString collectionState() const { return collection_state_; }
@@ -102,20 +108,20 @@ public:
     [[nodiscard]] QVariantList sensors() const { return sensors_; }
     [[nodiscard]] QVariantList devices() const { return devices_; }
     [[nodiscard]] ProcessTableModel* processes() { return &processes_; }
-    [[nodiscard]] int temporalWindowSeconds() const { return engine_.window_seconds(); }
-    [[nodiscard]] bool temporalLive() const { return engine_.follow_live(); }
-    [[nodiscard]] bool cursorExpired() const { return engine_.cursor_expired(); }
-    [[nodiscard]] qint64 cursorNs() const { return engine_.cursor_ns(); }
-    [[nodiscard]] qint64 temporalStartNs() const { return engine_.window_start_ns(); }
-    [[nodiscard]] qint64 temporalEndNs() const { return engine_.window_end_ns(); }
-    [[nodiscard]] QVariantList temporalTracks() const { return temporal_tracks_; }
-    [[nodiscard]] QVariantList temporalEvents() const { return temporal_events_; }
-    [[nodiscard]] QVariantList temporalStats() const { return temporal_stats_; }
-    [[nodiscard]] QVariantList temporalCorrelations() const { return temporal_correlations_; }
-    [[nodiscard]] QVariantList evidenceLimitations() const { return evidence_limitations_; }
-    [[nodiscard]] QVariantMap cursorValues() const { return cursor_values_; }
-    [[nodiscard]] double engineMs() const { return engine_.engine_ms(); }
-    [[nodiscard]] bool engineDeferred() const { return engine_.deferred(); }
+    [[nodiscard]] int temporalWindowSeconds() const { return view_.seconds; }
+    [[nodiscard]] bool temporalLive() const { return view_.follow; }
+    [[nodiscard]] bool cursorExpired() const { return view_.expired; }
+    [[nodiscard]] qint64 cursorNs() const { return view_.end; }
+    [[nodiscard]] qint64 temporalStartNs() const { return view_.begin; }
+    [[nodiscard]] qint64 temporalEndNs() const { return view_.end; }
+    [[nodiscard]] QVariantList temporalTracks() const { return view_.tracks; }
+    [[nodiscard]] QVariantList temporalEvents() const { return view_.events; }
+    [[nodiscard]] QVariantList temporalStats() const { return view_.stats; }
+    [[nodiscard]] QVariantList temporalCorrelations() const { return view_.correlations; }
+    [[nodiscard]] QVariantList evidenceLimitations() const { return view_.limits; }
+    [[nodiscard]] QVariantMap cursorValues() const { return view_.values; }
+    [[nodiscard]] double engineMs() const { return live_.second ? live_.second->engine_ms : 0; }
+    [[nodiscard]] bool engineDeferred() const { return view_.partial; }
 
     Q_INVOKABLE void setTemporalWindowSeconds(int seconds);
     Q_INVOKABLE void inspectAt(qint64 ns);
@@ -124,9 +130,9 @@ public:
     Q_INVOKABLE void inspectDiagnostic(const QString& ruleId, qint64 startNs, int windowSeconds);
     Q_INVOKABLE void inspectEvidence(const QVariantList& metrics, qint64 startNs, int windowSeconds);
 
-    [[nodiscard]] QVariantList diagnostics() const { return diagnostics_view_; }
-    [[nodiscard]] QVariantMap diagnosticStats() const { return diagnostic_stats_view_; }
-    [[nodiscard]] int ruleCount() const { return diagnostics_.rule_count(); }
+    [[nodiscard]] QVariantList diagnostics() const { return view_.diagnostics; }
+    [[nodiscard]] QVariantMap diagnosticStats() const { return view_.diagnosticStats; }
+    [[nodiscard]] int ruleCount() const { return rule_count_; }
     [[nodiscard]] bool uiActive() const { return ui_active_; }
     [[nodiscard]] bool collectionPaused() const { return collection_paused_; }
 
@@ -139,7 +145,7 @@ signals:
 private:
     void enqueueSnapshot(perflens::core::TelemetrySnapshot snapshot);
     void drainPending();
-    void applySnapshot(perflens::core::TelemetrySnapshot snapshot);
+    void applySnapshot(const perflens::core::TelemetrySnapshot& snapshot);
     static QVariantMap metricToVariant(const perflens::core::MetricSample* sample);
     static QVariantMap nodeToVariant(const perflens::core::TopologyNode& node);
 
@@ -148,14 +154,33 @@ private:
     perflens::collectors::DemoProvider demo_;
     perflens::core::ITelemetryProvider* provider_{nullptr};
     perflens::core::CollectionScheduler scheduler_;
-    perflens::core::SeriesHistory history_{180};
+    mutable std::mutex history_mutex_;
+    perflens::core::SeriesHistory history_{perflens::core::SeriesHistory::max_points};
     perflens::temporal::TemporalEngine engine_;
     perflens::diagnostics::DiagnosticEngine diagnostics_;
-    std::mutex engine_mutex_;
+    const int rule_count_{diagnostics_.rule_count()};
+    const std::string manifest_{diagnostics_.rule_manifest()};
+    struct Inspection {
+        int seconds{60};
+        qint64 cursor{};
+        std::vector<std::string> metrics;
+        std::uint64_t revision{};
+    } inspection_{60, 0, engine_.selected_metrics()};
+    struct View {
+        int seconds{60};
+        qint64 begin{}, end{};
+        bool follow{true}, expired{}, partial{};
+        QVariantList tracks, events, stats, correlations, limits, diagnostics;
+        QVariantMap values, diagnosticStats;
+        std::uint64_t revision{};
+    } view_;
+    std::uint64_t worker_revision_{};
+    std::atomic<bool> render_enabled_{true};
 
     std::mutex pending_mutex_;
-    std::optional<perflens::core::TelemetrySnapshot> pending_;
-    std::atomic<bool> apply_queued_{false};
+    LiveContext pending_, live_;
+    std::optional<View> pending_view_;
+    bool apply_queued_{};
 
     QString hostname_;
     QString distribution_;
@@ -172,7 +197,7 @@ private:
     QVariantMap series_;
     QVariantMap series_times_;
     QVariantMap instrumentation_;
-    std::uint64_t dropped_snapshots_{0};
+    std::atomic<std::uint64_t> dropped_snapshots_{0};
     QVariantList topology_;
     QVariantList logical_cpus_;
     QVariantList storage_;
@@ -180,14 +205,6 @@ private:
     QVariantList sensors_;
     QVariantList devices_;
     ProcessTableModel processes_;
-    QVariantList temporal_tracks_;
-    QVariantList temporal_events_;
-    QVariantList temporal_stats_;
-    QVariantList temporal_correlations_;
-    QVariantList evidence_limitations_;
-    QVariantMap cursor_values_;
-    QVariantList diagnostics_view_;
-    QVariantMap diagnostic_stats_view_;
     bool ui_active_{true};
     bool collection_paused_{false};
     bool background_collection_{true};
@@ -200,8 +217,10 @@ private:
 
     void applySchedulerPause();
 
-    void publishTemporal();
-    void publishDiagnostics();
+    void requestView();
+    void publish(LiveContext context);
+    void publishTemporal(View& view) const;
+    void publishDiagnostics(View& view) const;
     void appendHistory(const perflens::core::TelemetrySnapshot& snapshot);
-    void publishSeries();
+    void publishSeries(std::int64_t now);
 };

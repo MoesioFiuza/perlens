@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls
 import QtQuick.Layouts
 import PerfLens
 import "../Format.js" as Format
@@ -11,38 +12,48 @@ PageScaffold {
     property int selectedPid: -1
     property var selectedStart: 0
     property var selected: ({})
-    readonly property bool sideInspect: width >= 980
+    readonly property bool inspecting: selected.pid !== undefined
+    readonly property bool sideInspect: workspace.width >= 980
+    readonly property bool waiting: !telemetry.demonstration && telemetry.collectionState !== "live"
+                                    && telemetry.collectionState !== "not-implemented"
 
     function applySelection(row) {
         const rec = processModel.recordAt(row)
-        if (!rec || rec.pid === undefined) {
+        if (!rec || !(rec.pid > 0) || rec.starttime === undefined || rec.starttime === null) {
+            table.selectedRow = -1
             selectedPid = -1
             selectedStart = 0
             selected = ({})
             return
         }
+        table.selectedRow = row
         selectedPid = rec.pid
-        selectedStart = rec.starttime || 0
+        selectedStart = rec.starttime
         selected = rec
     }
 
     function restoreSelection() {
+        if (selectedPid <= 0)
+            return
+        // O filtro e a rotação da amostra podem ocultar a mesma identidade.
         const row = processModel.findRow(selectedPid, selectedStart)
         table.selectedRow = row
-        if (row >= 0)
-            selected = processModel.recordAt(row)
-        else if (selectedPid > 0)
-            selected = selected
+        selected = row >= 0 ? processModel.recordAt(row) : ({})
     }
 
     Connections {
         target: processModel
         function onCountChanged() { Qt.callLater(restoreSelection) }
+        function onDataChanged() { Qt.callLater(restoreSelection) }
+        function onLayoutChanged() { Qt.callLater(restoreSelection) }
     }
 
-    RowLayout {
+    GridLayout {
+        id: workspace
         anchors.fill: parent
-        spacing: Theme.space12
+        columns: page.sideInspect && page.inspecting ? 2 : 1
+        columnSpacing: Theme.space12
+        rowSpacing: Theme.space12
 
         ColumnLayout {
             Layout.fillWidth: true
@@ -51,6 +62,7 @@ PageScaffold {
 
             RowLayout {
                 Layout.fillWidth: true
+                Layout.fillHeight: false
                 spacing: Theme.space12
                 ShapeFrame {
                     Layout.fillWidth: true
@@ -66,8 +78,9 @@ PageScaffold {
                         font.family: Theme.fontMono
                         font.pixelSize: 13
                         clip: true
-                        onTextChanged: processModel.filter = text
-                        Accessible.name: "Pesquisar processos"
+                        text: processModel.filter
+                        onTextEdited: processModel.filter = text
+                        Accessible.name: qsTr("Pesquisar processos")
                     }
                     Text {
                         visible: search.text.length === 0 && !search.activeFocus
@@ -80,7 +93,15 @@ PageScaffold {
                     }
                 }
                 Text {
-                    text: processModel.count + " linhas"
+                    visible: processModel.count > 0 || !!processModel.filter
+                    text: {
+                        const count = Format.number(processModel.count, 0)
+                        if (telemetry.demonstration)
+                            return processModel.filter ? qsTr("Demo · %1 no filtro").arg(count)
+                                                       : qsTr("Amostra Demo: %1").arg(count)
+                        return processModel.filter ? qsTr("%1 no filtro · Amostra monitorada de até 400").arg(count)
+                                                   : qsTr("Amostra monitorada: %1 · Limite: 400").arg(count)
+                    }
                     color: Theme.textSecondary
                     font.family: Theme.fontMono
                     font.pixelSize: Theme.meta
@@ -89,31 +110,37 @@ PageScaffold {
 
             TechnicalTable {
                 id: table
+                visible: processModel.count > 0
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                Layout.preferredHeight: 1
                 model: processModel
+                columnWeights: [0.11, 0.30, 0.16, 0.13, 0.18, 0.12]
                 onHeaderActivated: function (column) { processModel.sortBy(column) }
-                onRowActivated: function (row) { applySelection(row) }
+                onRowActivated: function (row) { page.applySelection(row) }
             }
 
-            Loader {
-                visible: !page.sideInspect
-                active: visible
+            GeometricEmptyState {
+                visible: processModel.count === 0
                 Layout.fillWidth: true
-                Layout.preferredHeight: 168
-                sourceComponent: inspectPane
+                Layout.fillHeight: true
+                title: telemetry.collectionState === "not-implemented" ? qsTr("Processos indisponíveis")
+                       : telemetry.collectionPaused && page.waiting ? I18n.collectionPaused
+                       : page.waiting ? I18n.waitingSample
+                       : processModel.filter ? qsTr("Nenhum processo corresponde ao filtro")
+                       : qsTr("Nenhum processo na amostra")
             }
 
-            DiagnosticNotes { categoryFilter: "processes" }
+            DiagnosticNotes { categoryFilter: "processes"; Layout.fillHeight: false }
         }
 
         Loader {
-            visible: page.sideInspect
-            active: visible
-            Layout.preferredWidth: 280
-            Layout.maximumWidth: 320
-            Layout.fillHeight: true
-            Layout.alignment: Qt.AlignTop
+            visible: page.inspecting
+            active: page.inspecting
+            Layout.fillWidth: !page.sideInspect
+            Layout.fillHeight: page.sideInspect
+            Layout.preferredWidth: page.sideInspect ? Math.min(376, workspace.width * 0.32) : 0
+            Layout.preferredHeight: page.sideInspect ? 0 : Math.min(288, workspace.height * 0.42)
             sourceComponent: inspectPane
         }
     }
@@ -121,68 +148,116 @@ PageScaffold {
     Component {
         id: inspectPane
         GeometricFrame {
+            id: frame
+            readonly property var record: page.selected
+            implicitHeight: 184
             ColumnLayout {
                 width: parent.width
-                spacing: 6
-                Text {
-                    text: I18n.inspect
-                    color: Theme.textSecondary
-                    font.family: Theme.fontMono
-                    font.pixelSize: Theme.meta
-                    font.letterSpacing: 1.4
-                }
-                Text {
-                    visible: !(page.selected && page.selected.pid)
-                    text: I18n.selectProcess
-                    color: Theme.textSecondary
-                    font.family: Theme.fontUi
-                    font.pixelSize: Theme.meta
-                    wrapMode: Text.WordWrap
+                height: Math.max(0, frame.height - 2 * Theme.space12)
+                spacing: Theme.space8
+                RowLayout {
                     Layout.fillWidth: true
-                }
-                Repeater {
-                    model: page.selected && page.selected.pid ? [
-                        { k: "PID", v: String(page.selected.pid) },
-                        { k: "Nome", v: page.selected.name || "—" },
-                        { k: qsTr("Usuário"), v: page.selected.user || "—" },
-                        { k: "UID", v: page.selected.uid >= 0 ? String(page.selected.uid) : "—" },
-                        { k: "CPU", v: Format.number(page.selected.cpu, 1) + " %" },
-                        { k: "Memória", v: Format.bytes(page.selected.memory) },
-                        { k: "Estado", v: page.selected.state || "—" },
-                        { k: "Threads", v: page.selected.threads > 0 ? String(page.selected.threads) : "—" },
-                        { k: "Tempo", v: Format.duration(page.selected.elapsed) },
-                        { k: "Starttime", v: page.selected.starttime ? String(page.selected.starttime) : "—" },
-                        { k: "PPID", v: page.selected.ppid >= 0 ? String(page.selected.ppid) : "—" },
-                        { k: "CPU time", v: Format.duration(page.selected.cpuTime) },
-                        { k: "minflt", v: String(page.selected.minflt || 0) },
-                        { k: "majflt", v: String(page.selected.majflt || 0) },
-                        { k: "I/O leitura", v: page.selected.ioAvailable ? Format.bytes(page.selected.readBytes) : "—" },
-                        { k: "I/O escrita", v: page.selected.ioAvailable ? Format.bytes(page.selected.writeBytes) : "—" },
-                        { k: "Ctxt vol", v: page.selected.volCtx >= 0 ? String(page.selected.volCtx) : "—" },
-                        { k: "Ctxt invol", v: page.selected.involCtx >= 0 ? String(page.selected.involCtx) : "—" },
-                        { k: "cgroup", v: page.selected.cgroup || "—" },
-                        { k: "Estado métrica", v: page.selected.status || "—" }
-                    ] : []
-                    RowLayout {
+                    Layout.fillHeight: false
+                    spacing: Theme.space8
+                    Rectangle {
+                        implicitWidth: Theme.space8
+                        implicitHeight: Theme.space8
+                        rotation: 45
+                        color: Theme.accent
+                    }
+                    Text {
+                        text: I18n.inspect
+                        color: Theme.text
+                        font.family: Theme.fontDisplay
+                        font.capitalization: Font.AllUppercase
+                        font.pixelSize: Theme.subtitle
+                    }
+                    Text {
+                        text: "PID " + page.selectedPid
+                        color: Theme.text
+                        font.family: Theme.fontMono
+                        font.pixelSize: Theme.meta
                         Layout.fillWidth: true
-                        Text {
-                            text: modelData.k
-                            color: Theme.textSecondary
-                            font.family: Theme.fontUi
-                            font.pixelSize: 12
-                            Layout.preferredWidth: 92
-                        }
-                        Text {
-                            text: modelData.v
-                            color: Theme.text
-                            font.family: Theme.fontMono
-                            font.pixelSize: 12
-                            Layout.fillWidth: true
-                            wrapMode: Text.WordWrap
-                        }
+                    }
+                    GeometricButton {
+                        compact: true
+                        text: I18n.close
+                        onActivated: page.applySelection(-1)
+                    }
+                }
+                Rectangle { Layout.fillWidth: true; implicitHeight: Theme.hairline; color: Theme.structure }
+                Flickable {
+                    id: scroll
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    Layout.preferredHeight: 1
+                    contentWidth: width
+                    contentHeight: details.implicitHeight
+                    boundsBehavior: Flickable.StopAtBounds
+                    clip: true
+                    ScrollBar.vertical: ScrollBar {}
+                    Connections {
+                        target: page
+                        function onSelectedPidChanged() { scroll.contentY = 0 }
+                        function onSelectedStartChanged() { scroll.contentY = 0 }
+                    }
+                    GridLayout {
+                        id: details
+                        width: Math.max(0, scroll.width - Theme.space12)
+                        columns: page.sideInspect ? 1 : 2
+                        columnSpacing: Theme.space24
+                        rowSpacing: Theme.space8
+                        Detail { label: I18n.name; value: frame.record.name || "—" }
+                        Detail { label: I18n.state; value: frame.record.state || "—" }
+                        Detail { label: "CPU"; value: frame.record.cpuAvailable ? Format.measure(frame.record.cpu, "%", 1) : "—" }
+                        Detail { label: I18n.memory; value: Format.bytes(frame.record.memory) }
+                        Detail { label: qsTr("Amostra"); value: frame.record.reused ? qsTr("Reutilizada") : qsTr("Atual") }
+                        Detail { label: qsTr("Metadados"); value: frame.record.metadataReused ? qsTr("Reutilizados") : qsTr("Atuais") }
+                        Detail { label: qsTr("Tempo decorrido"); value: Format.duration(frame.record.elapsed) }
+                        Detail { label: qsTr("Tempo de CPU"); value: Format.duration(frame.record.cpuTime) }
+                        Detail { label: qsTr("Início (ticks)"); value: String(page.selectedStart) }
+                        Detail { label: "PPID"; value: frame.record.ppid >= 0 ? String(frame.record.ppid) : "—" }
+                        Detail { label: qsTr("Falhas menores"); value: Format.number(frame.record.minflt, 0) }
+                        Detail { label: qsTr("Falhas maiores"); value: Format.number(frame.record.majflt, 0) }
+                        Detail { label: qsTr("Usuário"); value: frame.record.user || "—" }
+                        Detail { label: "UID"; value: frame.record.uid >= 0 ? String(frame.record.uid) : "—" }
+                        Detail { label: I18n.read; value: Format.bytes(frame.record.readBytes) }
+                        Detail { label: I18n.write; value: Format.bytes(frame.record.writeBytes) }
+                        Detail { label: qsTr("Trocas voluntárias"); value: frame.record.volCtx >= 0 ? Format.number(frame.record.volCtx, 0) : "—" }
+                        Detail { label: qsTr("Trocas involuntárias"); value: frame.record.involCtx >= 0 ? Format.number(frame.record.involCtx, 0) : "—" }
+                        Detail { label: "Threads"; value: frame.record.threads >= 0 ? Format.number(frame.record.threads, 0) : "—" }
+                        Detail { label: "cgroup"; value: frame.record.cgroup || "—" }
                     }
                 }
             }
+        }
+    }
+
+    component Detail: RowLayout {
+        id: detail
+        required property string label
+        required property string value
+        Layout.fillWidth: true
+        Layout.preferredWidth: 1
+        Layout.alignment: Qt.AlignTop
+        spacing: Theme.space8
+        Text {
+            text: detail.label
+            color: Theme.textSecondary
+            font.family: Theme.fontUi
+            font.pixelSize: Theme.meta
+            Layout.preferredWidth: 116
+            wrapMode: Text.WordWrap
+        }
+        Text {
+            text: detail.value
+            textFormat: Text.PlainText
+            color: text === "—" ? Theme.unavailable : Theme.text
+            font.family: Theme.fontMono
+            font.pixelSize: Theme.meta
+            Layout.fillWidth: true
+            horizontalAlignment: Text.AlignRight
+            wrapMode: Text.Wrap
         }
     }
 }

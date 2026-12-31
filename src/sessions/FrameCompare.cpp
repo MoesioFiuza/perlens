@@ -1,4 +1,5 @@
 #include "FrameCompare.hpp"
+#include "VisualBucket.hpp"
 
 #include <locale>
 #include <atomic>
@@ -193,8 +194,7 @@ double percentile_sorted(const std::vector<double>& s, double p) {
     return s[std::min(n, rank) - 1];
 }
 
-// Envelope exclusivamente visual: um ponto por faixa, com mediana e faixa de
-// percentis. Lacunas não ligam faixas vizinhas. Não altera estatísticas.
+// Faixas contínuas usam mediana e percentis. Nas demais, conservar as quebras.
 class Envelope {
 public:
     Envelope(std::int64_t start, std::int64_t end)
@@ -202,17 +202,17 @@ public:
     void add(std::int64_t t, std::optional<double> v) {
         const auto bucket = std::max<std::int64_t>(0, t - start_) / width_;
         if (bucket != bucket_) { flush(); bucket_ = bucket; }
-        if (!v) { gap_ = t; return; }
-        if (!first_t_) first_t_ = t;
+        peaks_.add(t, v);
+        if (!v || !std::isfinite(*v)) return;
         last_t_ = t;
         values_.push_back(*v);
     }
     std::vector<ComparePoint> finish() { flush(); return std::move(points_); }
 private:
     void flush() {
-        if (gap_ && (!points_.empty() && points_.back().value))
-            points_.push_back({first_t_ ? *first_t_ : *gap_, {}});
-        if (!values_.empty() && last_t_) {
+        if (peaks_.has_gap()) {
+            peaks_.visit([&](auto t, auto v) { points_.push_back({t, v}); });
+        } else if (!values_.empty() && last_t_) {
             std::sort(values_.begin(), values_.end());
             ComparePoint p;
             p.time_ns = *last_t_;
@@ -223,14 +223,13 @@ private:
             p.max = values_.back();
             points_.push_back(p);
         }
-        if (gap_ && last_t_) points_.push_back({*last_t_, {}});
         values_.clear();
-        first_t_.reset();
         last_t_.reset();
-        gap_.reset();
+        peaks_ = {};
     }
     std::int64_t start_, width_, bucket_{-1};
-    std::optional<std::int64_t> first_t_, last_t_, gap_;
+    std::optional<std::int64_t> last_t_;
+    VisualBucket<std::int64_t> peaks_;
     std::vector<double> values_;
     std::vector<ComparePoint> points_;
 };
@@ -264,73 +263,53 @@ void compact_visual_series(std::vector<double>& ts, std::vector<double>& vs) {
     if (ts.size() != vs.size() || ts.size() < 8) return;
     const auto t0 = ts.front();
     const auto t1 = ts.back();
-    if (!(t1 > t0)) return;
-    constexpr std::size_t buckets = kMaxVisualIntervals / 4;
-    struct Peak {
-        double tmin{}, tmax{}, vmin{}, vmax{};
-        bool any{};
-    };
-    std::vector<Peak> peaks(buckets);
-    const auto width = (t1 - t0) / static_cast<double>(buckets);
-    for (std::size_t i = 0; i < ts.size(); ++i) {
-        if (!std::isfinite(vs[i])) continue;
-        auto k = std::min(buckets - 1, static_cast<std::size_t>((ts[i] - t0) / width));
-        auto& b = peaks[k];
-        if (!b.any) {
-            b = {ts[i], ts[i], vs[i], vs[i], true};
-            continue;
-        }
-        if (vs[i] <= b.vmin) {
-            b.vmin = vs[i];
-            b.tmin = ts[i];
-        }
-        if (vs[i] >= b.vmax) {
-            b.vmax = vs[i];
-            b.tmax = ts[i];
-        }
-    }
+    using Bucket = VisualBucket<double>;
+    constexpr std::size_t buckets = kMaxVisualIntervals / (2 * Bucket::max_output);
+    const bool ordered = t1 > t0 && std::isfinite(t1 - t0) && std::ranges::is_sorted(ts);
     std::vector<double> nt, nv;
-    nt.reserve(buckets * 2);
-    nv.reserve(buckets * 2);
-    bool gap = false;
-    for (const auto& b : peaks) {
-        if (!b.any) {
-            if (!gap && !nt.empty()) {
-                nt.push_back(nt.back());
-                nv.push_back(std::numeric_limits<double>::quiet_NaN());
-                gap = true;
-            }
-            continue;
+    nt.reserve(kMaxVisualIntervals);
+    nv.reserve(kMaxVisualIntervals);
+    auto append = [&](double t, std::optional<double> v) {
+        if (!v && !nv.empty() && !std::isfinite(nv.back())) return;
+        nt.push_back(t);
+        nv.push_back(v.value_or(std::numeric_limits<double>::quiet_NaN()));
+    };
+    Bucket bucket;
+    std::size_t previous{};
+    for (std::size_t i = 0; i < ts.size(); ++i) {
+        // Clock regressions must not reorder values on opposite sides of a break.
+        const auto k = ordered ? std::min(buckets - 1, std::size_t((ts[i] - t0) / (t1 - t0) * buckets))
+                               : i * buckets / ts.size();
+        if (k != previous) {
+            bucket.visit(append);
+            bucket = {};
+            previous = k;
         }
-        gap = false;
-        if (b.tmin <= b.tmax) {
-            nt.push_back(b.tmin);
-            nv.push_back(b.vmin);
-            if (b.tmax != b.tmin) {
-                nt.push_back(b.tmax);
-                nv.push_back(b.vmax);
-            }
-        } else {
-            nt.push_back(b.tmax);
-            nv.push_back(b.vmax);
-            nt.push_back(b.tmin);
-            nv.push_back(b.vmin);
-        }
+        if (i && ts[i] < ts[i-1]) bucket.add(ts[i], {});
+        bucket.add(ts[i], vs[i]);
     }
+    bucket.visit(append);
     ts.swap(nt);
     vs.swap(nv);
 }
 
 void downsample_series(FrameSideStats& side, const std::vector<std::uint64_t>& iv) {
-    if (iv.empty()) {
-        return;
-    }
-    const std::size_t step = std::max<std::size_t>(1, iv.size() / 240);
+    side.series_t_s.clear();
+    side.series_ft_ms.clear();
+    const std::size_t step = iv.size() / 240 + (iv.size() % 240 != 0);
     double t = 0;
-    for (std::size_t i = 0; i < iv.size(); i += step) {
-        t += static_cast<double>(iv[i]) / 1e9 * static_cast<double>(step);
-        side.series_t_s.push_back(t);
-        side.series_ft_ms.push_back(static_cast<double>(iv[i]) / 1e6);
+    for (std::size_t i = 0; i < iv.size();) {
+        VisualBucket<double> bucket;
+        const auto end = i + std::min(step, iv.size() - i);
+        for (; i < end; ++i) {
+            t += static_cast<double>(iv[i]) / 1e9;
+            if (!iv[i] || iv[i] > 1'000'000'000ull) bucket.add(t, {});
+            else bucket.add(t, iv[i] / 1e6);
+        }
+        bucket.visit([&](double time, std::optional<double> ms) {
+            side.series_t_s.push_back(time);
+            side.series_ft_ms.push_back(ms.value_or(std::numeric_limits<double>::quiet_NaN()));
+        });
     }
 }
 
@@ -516,7 +495,7 @@ void scan_frames(sqlite3* db, const std::string& id, const FrameStreamInfo& stre
                 vk_ok = frames::present_target_valid(p, j);
                 if (swapchain || vk_ok) break;
             }
-            if (!vk_ok) { ++excluded_calls; continue; }
+            if (!vk_ok) { gap(t); ++excluded_calls; continue; }
             const auto first_target = p.target_count ? p.targets[0].swapchain : 0;
             bool selected = !swapchain;
             for (unsigned j = 0; j < p.target_count; ++j) {
@@ -648,8 +627,9 @@ void load_hardware(sqlite3* db, const std::string& id, std::int64_t from, std::i
         side.telemetry_limited |= seen >= kMaxTelemetry;
         if (!n_ok || !maximum) continue;
         auto points = plot.finish();
-        if (metric == "gpu.power") for (const auto& point : points) if (point.value) {
-            side.series_power_t_s.push_back(point.time_ns / 1e9); side.series_power_w.push_back(*point.value);
+        if (metric == "gpu.power") for (const auto& point : points) {
+            side.series_power_t_s.push_back(point.time_ns / 1e9);
+            side.series_power_w.push_back(point.value.value_or(std::numeric_limits<double>::quiet_NaN()));
         }
         side.plots.emplace(k, std::move(points));
         temporal::SeriesStats stats{};
@@ -773,7 +753,7 @@ void fill_side_from_intervals(FrameSideStats& side, const std::vector<std::uint6
         side.events_per_min = (60.0 * 1e9 * static_cast<double>(evn)) / static_cast<double>(side.observed_ns);
     }
     side.distribution = make_distribution(ordered);
-    downsample_series(side, valid);
+    downsample_series(side, intervals_ns);
 }
 
 std::vector<MetricPair> compare_frame_metrics(const FrameSideStats& a, const FrameSideStats& b, double fps_target) {
@@ -1129,8 +1109,11 @@ FrameSideStats load_frame_side(const SessionStore& store, sqlite3* db, const Ses
                                std::int64_t t1, std::string& error, const FrameScanOptions& options) {
     FrameSideStats side;
     side.summary = meta;
+    if (cancelled(options)) { side.cancelled = true; return side; }
     const auto json = store.fingerprint_json(meta.id);
+    if (cancelled(options)) { side.cancelled = true; return side; }
     side.declared = declared_for(store, meta.id, json);
+    if (cancelled(options)) { side.cancelled = true; return side; }
     side.environment = env_from_json(json, meta);
     side.protocol_version = json_field(json, "capture.protocol");
     if (side.protocol_version.empty()) {
@@ -1185,11 +1168,17 @@ FrameSideStats load_frame_side(const SessionStore& store, sqlite3* db, const Ses
     return side;
 }
 
-FrameCompareResult compare_frame_sessions(const SessionStore& store, const FrameCompareRequest& req) {
+FrameCompareResult compare_frame_sessions(const SessionStore& store, const FrameCompareRequest& req,
+                                           const std::atomic<bool>* cancel) {
     const auto t0 = std::chrono::steady_clock::now();
     FrameCompareResult r;
+    FrameScanOptions options;
+    options.cancel = cancel;
+    if (cancelled(options)) return r;
     const auto sa = store.get(req.session_a);
+    if (cancelled(options)) return r;
     const auto sb = store.get(req.session_b);
+    if (cancelled(options)) return r;
     if (!sa || !sb) {
         r.error = "Uma das sessões não existe.";
         return r;
@@ -1204,12 +1193,20 @@ FrameCompareResult compare_frame_sessions(const SessionStore& store, const Frame
         r.error = error;
         return r;
     }
+    if (cancel) {
+        sqlite3_progress_handler(db.get(), 1024, [](void* context) -> int {
+            return cancelled(*static_cast<const FrameScanOptions*>(context));
+        }, &options);
+    }
     auto load = [&](const SessionSummary& meta, const FrameReplayScope& want, std::uint64_t sw, std::int64_t i0,
                     std::int64_t i1) {
-        return load_frame_side(store, db.get(), meta, want, sw, i0, i1, error);
+        return load_frame_side(store, db.get(), meta, want, sw, i0, i1, error, options);
     };
     auto a = load(*sa, req.stream_a, req.swapchain_a, req.a0, req.a1);
-    auto b = load(*sb, req.stream_b, req.swapchain_b, req.b0, req.b1);
+    if (cancelled(options)) return r;
+    FrameSideStats b;
+    if (error.empty()) b = load(*sb, req.stream_b, req.swapchain_b, req.b0, req.b1);
+    if (cancelled(options)) return r;
     if (!error.empty()) {
         r.error = error;
         r.cost_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

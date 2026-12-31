@@ -1,6 +1,7 @@
 #include "PerformanceComparisonModel.hpp"
 
 #include "sessions/Sqlite.hpp"
+#include "sessions/VisualBucket.hpp"
 
 #include <QFileInfo>
 #include <QJsonDocument>
@@ -475,22 +476,35 @@ QVariantList PerformanceComparisonModel::chart(const QString& kind, bool normali
             }
             return;
         }
-        struct Bin { std::vector<double> v; double t_last{}; bool any{}; bool gap{}; };
+        struct Bin {
+            std::vector<double> v;
+            double t_last{};
+            VisualBucket<double> peaks;
+        };
         std::vector<Bin> bins_v;
         bins_v.resize(static_cast<std::size_t>(bins));
         for (std::size_t k = 0; k < ts.size(); ++k) {
-            if (ts[k] < lo || ts[k] > hi) continue;
+            if (!std::isfinite(ts[k]) || ts[k] < lo || ts[k] > hi) continue;
             auto i = std::min(bins - 1, int((ts[k] - lo) / (hi - lo) * bins));
             if (i < 0) i = 0;
             auto& b = bins_v[std::size_t(i)];
-            if (!std::isfinite(vs[k])) { b.gap = true; continue; }
+            b.peaks.add(ts[k], vs[k]);
+            if (!std::isfinite(vs[k])) continue;
             b.v.push_back(vs[k]);
             b.t_last = ts[k];
-            b.any = true;
         }
         bool connected = false;
         for (auto& b : bins_v) {
-            if (!b.any) {
+            if (b.peaks.has_gap()) {
+                // A partial FPS window has no reliable presentation count.
+                b.peaks.visit([&](double t, std::optional<double> v) {
+                    if (fps && v) return;
+                    if (v || connected) push(points, t, num(v));
+                    connected = v.has_value();
+                });
+                continue;
+            }
+            if (b.v.empty()) {
                 if (connected) { push(points, lo, {}); connected = false; }
                 continue;
             }
@@ -498,7 +512,6 @@ QVariantList PerformanceComparisonModel::chart(const QString& kind, bool normali
             const auto mid = b.v[(b.v.size() - 1) / 2];
             const auto p10 = b.v[(b.v.size() * 10) / 100];
             const auto p90 = b.v[std::min(b.v.size() - 1, (b.v.size() * 90) / 100)];
-            if (b.gap && connected) push(points, b.t_last, {});
             if (fps) {
                 const auto rate = bin_s > 0 ? b.v.size() / bin_s : QVariant();
                 push(points, b.t_last, rate);

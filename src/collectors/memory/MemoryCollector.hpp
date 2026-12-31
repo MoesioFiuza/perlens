@@ -15,6 +15,8 @@ public:
 
 private:
     std::vector<core::MetricSample> last_samples_;
+    std::chrono::steady_clock::time_point inventory_ts_{};
+    std::vector<std::string> zram_devices_;
 
     platform::linuxos::CounterSample swap_in_{};
     platform::linuxos::CounterSample swap_out_{};

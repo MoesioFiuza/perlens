@@ -95,50 +95,87 @@ function storageMounted(device) {
     return !!(device && device.mount && String(device.mount).length > 0)
 }
 
+function storageMeasure(value, unit, digits = 1) {
+    return Number.isFinite(value) && value >= 0 ? measure(value, unit, digits) : "—"
+}
+
 function storageOccupancy(device) {
-    return storageMounted(device) && device.capacity > 0 && device.available
+    return storageMounted(device) && device.available === true
+           && Number.isFinite(device.capacity) && device.capacity > 0
+           && Number.isFinite(device.used) && device.used >= 0 && device.used <= device.capacity
 }
 
 function groupStorage(devices) {
     const list = devices || []
-    const disks = list.filter(d => d.kind === "disk")
-    const others = list.filter(d => d.kind !== "disk")
-    const used = {}
-    const tree = disks.map(disk => {
-        const children = others.filter(part => {
-            const match = part.id.indexOf(disk.id) === 0 || part.name.indexOf(disk.id) === 0
-            if (match)
-                used[part.id] = true
-            return match
-        })
-        return { disk: disk, children: children }
-    })
-    others.forEach(part => {
-        if (!used[part.id])
-            tree.push({ disk: part, children: [] })
-    })
+    const tree = []
+    const byId = Object.create(null)
+    for (const disk of list) {
+        if (disk.kind !== "disk")
+            continue
+        const group = { device: disk, partitions: [] }
+        byId[disk.id || disk.name] = group
+        tree.push(group)
+    }
+    for (const part of list) {
+        if (part.kind === "disk")
+            continue
+        // O kernel usa sda1 ou nvme0n1p1. Um prefixo também casaria sda com sdaa1.
+        const id = part.id || part.name || ""
+        const match = /^(.+\d)p[1-9]\d*$/.exec(id) || /^(.+\D)[1-9]\d*$/.exec(id)
+        const group = part.kind === "partition" && match && byId[match[1]]
+        if (group)
+            group.partitions.push(part)
+        else
+            tree.push({ device: part, partitions: [] })
+    }
     return tree
 }
 
 function groupSensors(sensors) {
     const groups = []
-    const index = {}
+    const index = Object.create(null)
+    const titles = [qsTr("CPU"), qsTr("GPU"), qsTr("SSD NVMe"), qsTr("Placa-mãe"), qsTr("Outros")]
+    const totals = [0, 0, 0, 0, 0]
     const list = sensors || []
-    for (let i = 0; i < list.length; ++i) {
-        const sensor = list[i]
-        const ctrl = sensor.controller && sensor.controller.length ? sensor.controller : ""
-        const hw = sensor.hwmon && sensor.hwmon.length ? sensor.hwmon : ""
-        const origin = sensor.origin && sensor.origin.length ? sensor.origin : ""
-        const key = [ctrl || sensor.device, hw, origin].filter(s => s && s.length).join(" · ")
-                    || (sensor.kind && sensor.kind.length ? sensor.kind
-                    : (sensor.unit && sensor.unit.length ? sensor.unit : "outros"))
+    for (const sensor of list) {
+        const chip = String(sensor.id || "").split(".hwmon")[0].toLowerCase()
+        const controller = sensor.controller || ""
+        let category = 4
+        if (["k10temp", "zenpower", "coretemp", "k8temp"].includes(chip)
+            || controller === "x86_pkg_temp" || (!sensor.origin && sensor.id === "tctl"))
+            category = 0
+        else if (["amdgpu", "radeon", "nouveau", "i915", "xe"].includes(chip)
+                 || (!sensor.origin && sensor.id === "edge" && sensor.label === "GPU Edge"))
+            category = 1
+        else if (chip === "nvme")
+            category = 2
+        else if (["asus_wmi_sensors", "asus_ec_sensors", "gigabyte_wmi", "asusec"].includes(chip)
+                 || /^(motherboard|mainboard)$/i.test(controller))
+            category = 3
+        // A shared PCI ancestor is not enough to merge two different monitor chips.
+        const key = [category, sensor.hwmon, controller, sensor.device].join("|")
         if (index[key] === undefined) {
             index[key] = groups.length
-            groups.push({ id: key, items: [] })
+            groups.push({ category, ordinal: ++totals[category], items: [] })
         }
         groups[index[key]].items.push(sensor)
     }
-    return groups
+    for (const group of groups)
+        group.title = titles[group.category] + (totals[group.category] > 1 ? " " + group.ordinal : "")
+    return groups.sort((a, b) => a.category - b.category || a.ordinal - b.ordinal)
+}
+
+function sensorLabel(sensor) {
+    const id = String(sensor.id || "")
+    const match = /^(.*)\.hwmon\d+\.(temp|fan|in|power)(\d+)$/.exec(id)
+    if (match && sensor.label === match[1] + " " + match[2] + match[3]) {
+        const labels = { temp: qsTr("Temperatura"), fan: qsTr("Ventoinha"),
+                         in: qsTr("Tensão"), power: qsTr("Potência") }
+        return labels[match[2]] + " " + match[3]
+    }
+    if (sensor.origin === "thermal")
+        return qsTr("Zona térmica") + " " + sensor.hwmon.replace("thermal_zone", "")
+    return sensor.label || "—"
 }
 
 function groupDevices(devices) {

@@ -755,12 +755,12 @@ FocusScope {
                         required property var modelData
                         Layout.fillWidth: true
                         wrapMode: Text.Wrap
-                        text: modelData.b + qsTr("  r %1  ρ %2  n %3  lag %4")
+                        text: Format.metricName(modelData.b, modelData.b) + qsTr(" · r %1 · ρ %2 · %3 pares · Cobertura %4")
                             .arg(root.value(modelData.pearson, 2))
                             .arg(root.value(modelData.spearman, 2))
-                            .arg(modelData.pairs || 0)
-                            .arg(modelData.lag ? qsTr("%1 × %2 ms").arg(modelData.lag)
-                                .arg(root.value((modelData.lagSeconds || 0) * 1000, 0)) : qsTr("0"))
+                            .arg(modelData.pairs)
+                            .arg(Format.percent(modelData.coverage))
+                            + (modelData.lag ? qsTr(" · Defasagem %1").arg(Format.measure(modelData.lagSeconds * 1000, "ms", 0)) : "")
                     }
                 }
                 Repeater {

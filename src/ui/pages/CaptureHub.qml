@@ -434,23 +434,30 @@ Item {
                         Fact {
                             show: root.app.originKind === "epic" && captureHub.heroic.supported
                             label: qsTr("Integração Heroic")
-                            value: captureHub.heroic.current ? qsTr("Pronta")
-                                   : captureHub.heroic.present ? qsTr("Desatualizada")
+                            value: captureHub.busy ? qsTr("Verificando")
+                                   : captureHub.heroic.current ? qsTr("Pronta")
+                                   : captureHub.heroic.updateAvailable ? qsTr("Atualização disponível")
+                                   : captureHub.heroic.present ? qsTr("Não verificada")
+                                   : !captureHub.heroic.sourceAvailable ? qsTr("Indisponível")
                                    : qsTr("Pendente")
+                            HoverHandler { id: heroicHover }
+                            ToolTip.visible: heroicHover.hovered && !captureHub.busy && !captureHub.heroic.current
+                            ToolTip.text: captureHub.heroic.detail || ""
                         }
                         RowLayout {
                             visible: root.hasApp && root.app.originKind === "epic" && captureHub.heroic.supported
+                            enabled: !captureHub.busy
                             Layout.fillWidth: true
                             spacing: Theme.space8
                             Item { Layout.preferredWidth: 148 }
                             GeometricButton {
-                                visible: !captureHub.heroic.present
+                                visible: !captureHub.heroic.present && captureHub.heroic.sourceAvailable
                                 text: qsTr("Instalar")
                                 compact: true
                                 onActivated: captureHub.installHeroic()
                             }
                             GeometricButton {
-                                visible: captureHub.heroic.present && !captureHub.heroic.current
+                                visible: captureHub.heroic.updateAvailable === true
                                 text: qsTr("Atualizar")
                                 compact: true
                                 onActivated: captureHub.installHeroic()

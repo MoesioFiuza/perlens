@@ -53,6 +53,7 @@ ColumnLayout {
         valuesTop: telemetry.series["storage.read_bytes_per_s"] || []
         valuesBottom: telemetry.series["storage.write_bytes_per_s"] || []
         times: telemetry.seriesTimes["storage.read_bytes_per_s"] || []
+        timesBottom: telemetry.seriesTimes["storage.write_bytes_per_s"] || []
         available: !!(telemetry.metrics["storage.read_bytes_per_s"] && telemetry.metrics["storage.read_bytes_per_s"].available)
         emptyReason: (telemetry.metrics["storage.read_bytes_per_s"] && telemetry.metrics["storage.read_bytes_per_s"].reason) || I18n.unavailable
     }
@@ -98,6 +99,7 @@ ColumnLayout {
         valuesTop: telemetry.series["network.rx_bytes_per_s"] || []
         valuesBottom: telemetry.series["network.tx_bytes_per_s"] || []
         times: telemetry.seriesTimes["network.rx_bytes_per_s"] || []
+        timesBottom: telemetry.seriesTimes["network.tx_bytes_per_s"] || []
         available: !!(telemetry.metrics["network.rx_bytes_per_s"] && telemetry.metrics["network.rx_bytes_per_s"].available)
         emptyReason: (telemetry.metrics["network.rx_bytes_per_s"] && telemetry.metrics["network.rx_bytes_per_s"].reason) || I18n.unavailable
     }

@@ -20,6 +20,24 @@
 #include "frames/Capture.hpp"
 #endif
 
+namespace {
+// Use only the bundle belonging to the running executable, not a launcher on PATH.
+std::pair<std::string, std::string> heroicSource() {
+#ifdef PERFLENS_NATIVE_CAPTURE_ENABLED
+    const auto dir = QCoreApplication::applicationDirPath();
+    const auto run = dir + QStringLiteral("/perflens-run");
+    if (!QFileInfo(run).isExecutable()) return {};
+    const QStringList candidates{dir + QStringLiteral("/native-capture"),
+                                 dir + QStringLiteral("/../lib64/perflens/native-capture"),
+                                 dir + QStringLiteral("/../lib/perflens/native-capture")};
+    for (const auto& path : candidates) {
+        if (QFileInfo(path).isDir()) return {run.toStdString(), QDir::cleanPath(path).toStdString()};
+    }
+#endif
+    return {};
+}
+}
+
 CaptureHubModel::CaptureHubModel(SessionController& sessions, QObject* parent)
     : QObject(parent)
     , sessions_(sessions) {
@@ -44,7 +62,9 @@ CaptureHubModel::CaptureHubModel(SessionController& sessions, QObject* parent)
         if (task_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
             return;
         }
-        apply(task_.get());
+        auto [apps, integration] = task_.get();
+        applyHeroic(integration);
+        apply(std::move(apps));
         busy_ = false;
         updateStatus();
         emit busyChanged();
@@ -55,7 +75,7 @@ CaptureHubModel::CaptureHubModel(SessionController& sessions, QObject* parent)
     live_.setInterval(2000);
     QObject::connect(&live_, &QTimer::timeout, this, [this] { refreshLive(); });
     live_.start();
-    refreshHeroic();
+    applyHeroic({});
     refresh();
 }
 
@@ -97,13 +117,15 @@ void CaptureHubModel::refresh() {
     busy_ = true;
     status_ = QStringLiteral("A descobrir");
     emit busyChanged();
-    task_ = std::async(std::launch::async, [] {
+    task_ = std::async(std::launch::async, [source = heroicSource()] {
         auto steam = perflens::apps::discover_steam();
         auto heroic = perflens::apps::discover_heroic();
         steam.insert(steam.end(), std::make_move_iterator(heroic.begin()),
                      std::make_move_iterator(heroic.end()));
         auto reg = perflens::apps::load_registry();
-        return perflens::apps::merge_catalog(std::move(steam), reg);
+        return Catalog{perflens::apps::merge_catalog(std::move(steam), reg),
+                       perflens::apps::inspect_heroic_integration(perflens::core::kAppVersion,
+                                                                  source.first, source.second)};
     });
     poll_.start();
 }
@@ -371,8 +393,7 @@ bool CaptureHubModel::addNative(const QString& name, const QString& path, const 
     return true;
 }
 
-void CaptureHubModel::refreshHeroic() {
-    const auto st = perflens::apps::inspect_heroic_integration(perflens::core::kAppVersion);
+void CaptureHubModel::applyHeroic(const perflens::apps::HeroicIntegration& st) {
     QVariantMap m;
     m.insert(QStringLiteral("prefix"), QString::fromStdString(st.prefix));
     m.insert(QStringLiteral("wrapper"), QString::fromStdString(st.wrapper));
@@ -380,6 +401,8 @@ void CaptureHubModel::refreshHeroic() {
     m.insert(QStringLiteral("version"), QString::fromStdString(st.version));
     m.insert(QStringLiteral("present"), st.present);
     m.insert(QStringLiteral("current"), st.current);
+    m.insert(QStringLiteral("updateAvailable"), st.update_available);
+    m.insert(QStringLiteral("sourceAvailable"), st.source_available);
     m.insert(QStringLiteral("detail"), QString::fromStdString(st.detail));
 #ifdef PERFLENS_NATIVE_CAPTURE_ENABLED
     m.insert(QStringLiteral("supported"), true);
@@ -417,57 +440,24 @@ void CaptureHubModel::refreshLive() {
     filter();
 }
 
-namespace {
-
-QString findLayerDir(const QString& launcher) {
-    const auto dir = QFileInfo(launcher).absolutePath();
-    const QStringList cands{dir + QStringLiteral("/native-capture"),
-                            dir + QStringLiteral("/../lib64/perflens/native-capture"),
-                            dir + QStringLiteral("/../lib/perflens/native-capture"),
-                            QDir::homePath() + QStringLiteral("/.local/lib64/perflens/native-capture"),
-                            QDir::homePath() + QStringLiteral("/.local/lib/perflens/native-capture")};
-    for (const auto& c : cands) {
-        if (QFileInfo::exists(c + QStringLiteral("/VK_LAYER_PERFLENS_frame_capture.json"))
-            && QFileInfo::exists(c + QStringLiteral("/libperflens_frame_layer.so"))) {
-            return QFileInfo(c).canonicalFilePath();
-        }
-    }
-    return {};
-}
-
-} // namespace
-
 bool CaptureHubModel::installHeroic() {
+    if (busy_) return false;
     std::string error;
-    auto wrapper = launcher_;
-    auto layer = findLayerDir(wrapper);
-    const auto beside = QCoreApplication::applicationDirPath() + QStringLiteral("/perflens-run");
-    const auto beside_layer = findLayerDir(beside);
-    if (QFileInfo(beside).isExecutable() && !beside_layer.isEmpty()) {
-        wrapper = beside;
-        layer = beside_layer;
-    }
-    if (layer.isEmpty() || !perflens::apps::install_heroic_integration(
-                               wrapper.toStdString(), layer.toStdString(), perflens::core::kAppVersion, error)) {
-        status_ = QString::fromStdString(error.empty() ? "layer local ausente" : error);
-        emit busyChanged();
-        refreshHeroic();
-        return false;
-    }
-    refreshHeroic();
+    const auto [wrapper, layer] = heroicSource();
+    const bool ok = perflens::apps::install_heroic_integration(wrapper, layer, perflens::core::kAppVersion, error);
+    applyHeroic(perflens::apps::inspect_heroic_integration(perflens::core::kAppVersion, wrapper, layer));
     filter();
-    return true;
+    if (!ok) { status_ = QString::fromStdString(error); emit busyChanged(); }
+    return ok;
 }
 
 bool CaptureHubModel::removeHeroic() {
+    if (busy_) return false;
     std::string error;
-    if (!perflens::apps::remove_heroic_integration(error)) {
-        status_ = QString::fromStdString(error);
-        emit busyChanged();
-        refreshHeroic();
-        return false;
-    }
-    refreshHeroic();
+    const bool ok = perflens::apps::remove_heroic_integration(error);
+    const auto [wrapper, layer] = heroicSource();
+    applyHeroic(perflens::apps::inspect_heroic_integration(perflens::core::kAppVersion, wrapper, layer));
     filter();
-    return true;
+    if (!ok) { status_ = QString::fromStdString(error); emit busyChanged(); }
+    return ok;
 }

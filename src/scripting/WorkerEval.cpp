@@ -7,6 +7,7 @@ extern "C" {
 #include "lua.h"
 }
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -51,6 +52,14 @@ void push_metric(lua_State* L, const PackedMetric* sample) {
     lua_setfield(L, -2, "freshness");
     lua_pushstring(L, sample->unit.c_str());
     lua_setfield(L, -2, "unit");
+    lua_pushinteger(L, sample->timestamp_ns);
+    lua_setfield(L, -2, "timestamp_ns");
+    lua_pushstring(L, sample->source.c_str());
+    lua_setfield(L, -2, "source");
+    if (!sample->entity.empty()) {
+        lua_pushstring(L, sample->entity.c_str());
+        lua_setfield(L, -2, "entity");
+    }
     if (sample->available) {
         lua_pushnumber(L, sample->value);
     } else {
@@ -72,7 +81,8 @@ int l_stats(lua_State* L) {
     const auto* req = pack(L);
     const auto id = luaL_checkstring(L, 1 + self_off(L));
     for (const auto& st : req->stats) {
-        if (st.metric_id != id) {
+        // Sem estatística calculada, a contagem continua disponível em coverage().
+        if (st.metric_id != id || !st.sufficient) {
             continue;
         }
         lua_newtable(L);
@@ -136,12 +146,16 @@ int l_correlation(lua_State* L) {
         lua_newtable(L);
         lua_pushboolean(L, c.valid ? 1 : 0);
         lua_setfield(L, -2, "valid");
-        lua_pushnumber(L, c.pearson);
-        lua_setfield(L, -2, "pearson");
-        lua_pushnumber(L, c.spearman);
-        lua_setfield(L, -2, "spearman");
-        lua_pushinteger(L, c.lag_steps);
-        lua_setfield(L, -2, "lag");
+        if (c.valid) {
+            lua_pushnumber(L, c.pearson);
+            lua_setfield(L, -2, "pearson");
+            lua_pushnumber(L, c.spearman);
+            lua_setfield(L, -2, "spearman");
+            if (c.lag_steps) {
+                lua_pushinteger(L, c.lag_steps);
+                lua_setfield(L, -2, "lag");
+            }
+        }
         lua_pushinteger(L, c.pairs);
         lua_setfield(L, -2, "pairs");
         lua_pushinteger(L, c.window_seconds);
@@ -183,11 +197,32 @@ int l_coverage(lua_State* L) {
     return 1;
 }
 
+void set_context(lua_State* L, const IpcRequest& req) {
+    lua_pushstring(L, req.source.c_str());
+    lua_setfield(L, -2, "source");
+    lua_pushstring(L, req.origin.c_str());
+    lua_setfield(L, -2, "data_origin");
+    if (!req.session.empty()) {
+        lua_pushstring(L, req.session.c_str());
+        lua_setfield(L, -2, "session");
+    }
+    lua_pushinteger(L, req.as_of_ns);
+    lua_setfield(L, -2, "as_of_ns");
+}
+
 int l_instrumentation(lua_State* L) {
     lua_newtable(L);
+    set_context(L, *pack(L));
     lua_pushstring(L, "worker");
     lua_setfield(L, -2, "origin");
     return 1;
+}
+
+void set_measure(lua_State* L, const char* field, const std::optional<double>& value) {
+    if (value && std::isfinite(*value) && *value >= 0) {
+        lua_pushnumber(L, *value);
+        lua_setfield(L, -2, field);
+    }
 }
 
 int l_processes(lua_State* L) {
@@ -200,10 +235,10 @@ int l_processes(lua_State* L) {
         lua_setfield(L, -2, "pid");
         lua_pushstring(L, p.name.c_str());
         lua_setfield(L, -2, "name");
-        lua_pushnumber(L, p.cpu);
-        lua_setfield(L, -2, "cpu");
-        lua_pushnumber(L, p.memory);
-        lua_setfield(L, -2, "memory");
+        lua_pushboolean(L, p.cpu && std::isfinite(*p.cpu) && *p.cpu >= 0);
+        lua_setfield(L, -2, "cpu_available");
+        set_measure(L, "cpu", p.cpu);
+        set_measure(L, "memory", p.memory);
         lua_rawseti(L, -2, i++);
     }
     return 1;
@@ -217,18 +252,12 @@ int l_storage(lua_State* L) {
         lua_newtable(L);
         lua_pushstring(L, d.id.c_str());
         lua_setfield(L, -2, "id");
-        lua_pushnumber(L, d.read_iops);
-        lua_setfield(L, -2, "read_iops");
-        lua_pushnumber(L, d.write_iops);
-        lua_setfield(L, -2, "write_iops");
-        lua_pushnumber(L, d.queue_depth);
-        lua_setfield(L, -2, "queue_depth");
-        lua_pushnumber(L, d.busy_percent);
-        lua_setfield(L, -2, "busy_percent");
-        lua_pushnumber(L, d.busy_percent_raw);
-        lua_setfield(L, -2, "busy_percent_raw");
-        lua_pushnumber(L, d.read_latency_ms);
-        lua_setfield(L, -2, "read_latency_ms");
+        set_measure(L, "read_iops", d.read_iops);
+        set_measure(L, "write_iops", d.write_iops);
+        set_measure(L, "queue_depth", d.queue_depth);
+        set_measure(L, "busy_percent", d.busy_percent);
+        set_measure(L, "busy_percent_raw", d.busy_percent_raw);
+        set_measure(L, "read_latency_ms", d.read_latency_ms);
         lua_rawseti(L, -2, i++);
     }
     return 1;
@@ -238,12 +267,16 @@ int l_entities(lua_State* L) {
     const auto* req = pack(L);
     lua_newtable(L);
     int i = 1;
-    lua_pushstring(L, "cpu");
-    lua_rawseti(L, -2, i++);
-    lua_pushstring(L, "gpu");
-    lua_rawseti(L, -2, i++);
-    lua_pushstring(L, "memory");
-    lua_rawseti(L, -2, i++);
+    // O histórico conserva os IDs das métricas, mas não a entidade de cada amostra.
+    for (std::string_view id : {"cpu", "gpu", "memory"}) {
+        if (std::any_of(req->metrics.begin(), req->metrics.end(), [&](const auto& metric) {
+                return metric.entity == id || (metric.id.starts_with(id) && metric.id.size() > id.size()
+                                                && metric.id[id.size()] == '.');
+            })) {
+            lua_pushlstring(L, id.data(), id.size());
+            lua_rawseti(L, -2, i++);
+        }
+    }
     for (const auto& d : req->storage) {
         lua_pushstring(L, d.id.c_str());
         lua_rawseti(L, -2, i++);
@@ -317,13 +350,16 @@ void collect_metric(lua_State* L, IpcResponse& res, std::int64_t ts) {
     m.entity = field_str(L, -1, "entity");
     m.availability = field_str(L, -1, "availability");
     lua_getfield(L, -1, "value");
-    if (lua_isnumber(L, -1)) {
-        m.value = lua_tonumber(L, -1);
+    const bool numeric = lua_type(L, -1) == LUA_TNUMBER;
+    if (numeric) m.value = lua_tonumber(L, -1);
+    lua_pop(L, 1);
+    if (!numeric || !std::isfinite(m.value)
+        || (!m.availability.empty() && m.availability != "available" && m.availability != "derived")) {
+        if (res.warnings.size() < kMaxMetricsOut)
+            res.warnings.emplace_back("Métrica ignorada: valor indisponível ou inválido.");
+        return;
     }
-    lua_pop(L, 1);
-    lua_getfield(L, -1, "timestamp");
-    m.timestamp_ns = lua_isnumber(L, -1) ? static_cast<std::int64_t>(lua_tonumber(L, -1)) : ts;
-    lua_pop(L, 1);
+    m.timestamp_ns = ts;
     if (m.availability.empty()) {
         m.availability = "available";
     }
@@ -373,6 +409,7 @@ IpcResponse evaluate_isolated(const IpcRequest& req) {
         return res;
     }
     lua_newtable(L);
+    set_context(L, req);
     lua_pushcfunction(L, l_metric);
     lua_setfield(L, -2, "metric");
     lua_pushcfunction(L, l_stats);
@@ -435,16 +472,12 @@ IpcResponse evaluate_isolated(const IpcRequest& req) {
         }
         lua_pop(L, 1);
         lua_getfield(L, -1, "id");
-        if (lua_isstring(L, -1) && field_str(L, -2, "value").empty()) {
-            lua_pop(L, 1);
-            lua_getfield(L, -1, "value");
-            if (lua_isnumber(L, -1)) {
-                collect_metric(L, res, req.as_of_ns);
-            }
-            lua_pop(L, 1);
-        } else {
-            lua_pop(L, 1);
-        }
+        const bool has_id = lua_isstring(L, -1);
+        lua_pop(L, 1);
+        lua_getfield(L, -1, "value");
+        const bool has_value = !lua_isnil(L, -1);
+        lua_pop(L, 1);
+        if (has_id && has_value) collect_metric(L, res, req.as_of_ns);
         res.ok = true;
     } else {
         res.error = "resultado Lua inválido";

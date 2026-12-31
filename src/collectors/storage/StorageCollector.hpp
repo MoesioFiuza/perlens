@@ -27,8 +27,11 @@ private:
 
     int read_failures_{0};
 
+    void refresh_inventory();
+    std::chrono::steady_clock::time_point inventory_ts_{};
+    std::vector<core::StorageDeviceView> inventory_;
+    std::unordered_map<std::string, std::string> nvme_temperature_paths_;
     std::unordered_map<std::string, DiskCounters> previous_;
-    std::unordered_map<std::string, std::string> models_;
 };
 
 } // namespace perflens::collectors

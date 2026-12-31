@@ -26,6 +26,8 @@ private:
     };
 
     std::unordered_map<std::string, IfaceCounters> previous_;
+    std::chrono::steady_clock::time_point inventory_ts_{};
+    std::unordered_map<std::string, std::string> kinds_;
     platform::linuxos::CounterSample tcp_retrans_{};
     int read_failures_{0};
 };

@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls
 import QtQuick.Layouts
 import PerfLens
 import "../Format.js" as Format
@@ -16,77 +17,93 @@ PageScaffold {
         return out
     }
 
+    component Reading: ColumnLayout {
+        id: reading
+        required property string label
+        required property string key
+        property bool primary: false
+        property bool bytes: false
+        readonly property var metric: telemetry.metrics[key]
+        readonly property bool present: Format.metricAvailable(metric)
+        Layout.fillWidth: true
+        Layout.preferredWidth: 1
+        spacing: Theme.space4
+        Text {
+            Layout.fillWidth: true
+            text: reading.label
+            color: Theme.textSecondary
+            font.family: Theme.fontUi
+            font.pixelSize: Theme.meta
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.WordWrap
+        }
+        Text {
+            Layout.fillWidth: true
+            text: !reading.present ? "—" : reading.bytes ? Format.bytes(reading.metric.value)
+                  : reading.metric.display + (reading.metric.unit ? " " + reading.metric.unit : "")
+            textFormat: Text.PlainText
+            color: reading.present ? Theme.text : Theme.unavailable
+            font.family: Theme.fontMono
+            font.pixelSize: reading.primary ? 24 : Theme.body
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.Wrap
+            Accessible.name: reading.label + ": " + text
+        }
+        HoverHandler { id: hover }
+        ToolTip.visible: hover.hovered && !present
+        ToolTip.text: (metric && metric.reason) || I18n.unavailable
+    }
+
     PanelBody {
         anchors.fill: parent
 
-        RowLayout {
+        GeometricFrame {
             Layout.fillWidth: true
-            spacing: Theme.space12
-            Layout.alignment: Qt.AlignTop
+            Layout.maximumWidth: 1080
+            Layout.alignment: Qt.AlignHCenter
 
-            ConcentricIndicator {
-                Layout.alignment: Qt.AlignTop
-                Layout.preferredWidth: 96
-                Layout.preferredHeight: 96
-                Layout.maximumWidth: 96
-                value: telemetry.metrics["gpu.utilization"] && telemetry.metrics["gpu.utilization"].available
-                       ? telemetry.metrics["gpu.utilization"].value : 0
-                available: !!(telemetry.metrics["gpu.utilization"] && telemetry.metrics["gpu.utilization"].available)
-            }
+            ColumnLayout {
+                width: parent.width
+                spacing: Theme.space12
 
-            GridLayout {
-                Layout.fillWidth: true
-                columns: Format.panelColumns(width) >= 3 ? 3 : 2
-                columnSpacing: Theme.space8
-                rowSpacing: Theme.space8
-
-                MetricCard {
-                    label: I18n.utilization
-                    metric: telemetry.metrics["gpu.utilization"] || {}
-                }
-                MetricCard {
-                    label: I18n.temperature
-                    metric: telemetry.metrics["gpu.temperature"] || {}
-                    secondary: {
-                        const j = telemetry.metrics["gpu.temperature.junction"]
-                        return j && j.available ? "Junção " + j.display + " °C" : ""
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Theme.space12
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 1
+                        spacing: Theme.space12
+                        Reading { label: I18n.temperature; key: "gpu.temperature"; primary: true }
+                        Rectangle { Layout.fillWidth: true; implicitHeight: Theme.hairline; color: Theme.structure }
+                        Reading { label: qsTr("Hotspot"); key: "gpu.temperature.junction"; primary: true }
+                    }
+                    ConcentricIndicator {
+                        utilization: telemetry.metrics["gpu.utilization"]
+                        vram: telemetry.metrics["vram.used_ratio"]
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 1
+                        spacing: Theme.space12
+                        Reading { label: I18n.power; key: "gpu.power"; primary: true }
+                        Rectangle { Layout.fillWidth: true; implicitHeight: Theme.hairline; color: Theme.structure }
+                        Reading { label: qsTr("Limite de potência"); key: "gpu.power.limit"; primary: true }
                     }
                 }
-                MetricCard {
-                    label: I18n.power
-                    metric: telemetry.metrics["gpu.power"] || {}
-                    secondary: telemetry.metrics["gpu.power.limit"] && telemetry.metrics["gpu.power.limit"].available
-                               ? "Limite " + telemetry.metrics["gpu.power.limit"].display + " W" : ""
-                }
-                MetricCard {
-                    label: "GTT"
-                    metric: telemetry.metrics["gtt.used_ratio"] || {}
-                }
-                MetricCard {
-                    label: "PCIe"
-                    metric: telemetry.metrics["gpu.pcie.width"] || {}
-                    secondary: {
-                        const s = telemetry.metrics["gpu.pcie.speed"]
-                        return s && s.available ? s.display + " " + s.unit : (s && s.reason ? s.reason : "")
-                    }
-                }
-                MetricCard {
-                    label: "VRAM"
-                    metric: telemetry.metrics["vram.used_ratio"] || {}
-                    secondary: telemetry.metrics["vram.used_bytes"] && telemetry.metrics["vram.used_bytes"].available
-                               ? telemetry.metrics["vram.used_bytes"].display + " " + telemetry.metrics["vram.used_bytes"].unit
-                               : ""
-                }
-                MetricCard {
-                    label: "Frequência"
-                    metric: telemetry.metrics["gpu.frequency"] || {}
-                    secondary: telemetry.metrics["gpu.memory_frequency"] && telemetry.metrics["gpu.memory_frequency"].available
-                               ? "Mem " + telemetry.metrics["gpu.memory_frequency"].display + " MHz"
-                               : ""
-                }
-                MetricCard {
-                    label: "Ventoinha"
-                    metric: telemetry.metrics["gpu.fan_rpm"] || {}
+                Rectangle { Layout.fillWidth: true; implicitHeight: Theme.hairline; color: Theme.structure }
+                GridLayout {
+                    Layout.fillWidth: true
+                    columns: width >= 524 ? 4 : 2
+                    columnSpacing: Theme.space8
+                    rowSpacing: Theme.space12
+                    Reading { label: qsTr("VRAM em uso"); key: "vram.used_bytes"; bytes: true }
+                    Reading { label: qsTr("VRAM total"); key: "vram.total_bytes"; bytes: true }
+                    Reading { label: qsTr("Uso de GTT"); key: "gtt.used_ratio" }
+                    Reading { label: qsTr("Ventoinha"); key: "gpu.fan_rpm" }
+                    Reading { label: qsTr("Frequência da GPU"); key: "gpu.frequency" }
+                    Reading { label: qsTr("Frequência da VRAM"); key: "gpu.memory_frequency" }
+                    Reading { label: qsTr("Largura PCIe"); key: "gpu.pcie.width" }
+                    Reading { label: qsTr("Taxa PCIe por via"); key: "gpu.pcie.speed" }
                 }
             }
         }
@@ -156,6 +173,7 @@ PageScaffold {
         }
 
         PanelSection {
+            visible: gpuDevices.length > 0
             title: I18n.device
         }
 
@@ -169,6 +187,9 @@ PageScaffold {
                     spacing: 4
                     Text {
                         text: modelData.name
+                        width: parent.width
+                        wrapMode: Text.Wrap
+                        textFormat: Text.PlainText
                         color: Theme.text
                         font.family: Theme.fontUi
                         font.pixelSize: Theme.body

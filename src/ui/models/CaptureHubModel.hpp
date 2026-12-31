@@ -77,7 +77,7 @@ private:
     void updateStatus();
     void persistSelected();
     void describeSelected();
-    void refreshHeroic();
+    void applyHeroic(const perflens::apps::HeroicIntegration& state);
     void refreshLive();
     QVariantMap toVariant(const perflens::apps::Application& a) const;
     SessionController& sessions_;
@@ -95,6 +95,7 @@ private:
     bool busy_{false};
     bool show_components_{false};
     int components_{0};
-    std::future<std::vector<perflens::apps::Application>> task_;
+    using Catalog = std::pair<std::vector<perflens::apps::Application>, perflens::apps::HeroicIntegration>;
+    std::future<Catalog> task_;
     QTimer poll_;
 };

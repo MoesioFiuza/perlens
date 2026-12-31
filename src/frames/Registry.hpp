@@ -135,7 +135,7 @@ public:
             if (!s.count) {
                 s.first = p.enter_ns;
                 add(sk, {FrameEvent::stream_start, p.enter_ns, p.enter_ns});
-            } else if (!temporal_gap && s.previous_valid && valid && s.epoch == epoch && s.capture_epoch == capture_epoch
+            } else if (!missing && !temporal_gap && s.previous_valid && valid && s.epoch == epoch && s.capture_epoch == capture_epoch
                        && p.sequence == s.seq + 1 && p.enter_ns > s.last && p.enter_ns - s.last <= idle_ns) {
                 const auto ns = p.enter_ns - s.last;
                 point.interval = ns;
@@ -191,6 +191,11 @@ public:
             if (auto e = s.detector.finish()) add(key, *e);
             add(key, {FrameEvent::producer_exit, now, now});
         }
+    }
+
+    void reclaim_ended() {
+        std::erase_if(series, [](const auto& item) { return item.second.ended; });
+        events_discarded += std::erase_if(events, [&](const Event& e) { return !series.contains(e.stream); });
     }
 
     void finish() {

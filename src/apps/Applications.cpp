@@ -7,15 +7,19 @@
 #include "sessions/Paths.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <filesystem>
+#include <fcntl.h>
 #include <fstream>
 #include <initializer_list>
 #include <sstream>
 #include <system_error>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace perflens::apps {
@@ -125,44 +129,95 @@ constexpr const char* kWrapperName = "perflens-run";
 constexpr const char* kLayerJson = "VK_LAYER_PERFLENS_frame_capture.json";
 constexpr const char* kLayerSo = "libperflens_frame_layer.so";
 
-bool layer_bundle(const std::filesystem::path& dir) {
-    return readable_file(dir / kLayerJson) && readable_file(dir / kLayerSo);
-}
-
-bool elf64_x86_64(const std::filesystem::path& p) {
-    std::ifstream in(p, std::ios::binary);
-    unsigned char b[20]{};
-    if (!in.read(reinterpret_cast<char*>(b), 20)) {
-        return false;
+struct Artifact {
+    int fd;
+    struct stat info{};
+    explicit Artifact(const std::filesystem::path& path, off_t limit = 1 << 20)
+        : fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)) {
+        if (fd >= 0 && (::fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_size <= 0 || info.st_size > limit)) {
+            ::close(fd);
+            fd = -1;
+        }
     }
-    return b[0] == 0x7f && b[1] == 'E' && b[2] == 'L' && b[3] == 'F' && b[4] == 2 && b[5] == 1 && b[18] == 0x3e
-        && b[19] == 0;
-}
+    Artifact(const Artifact&) = delete;
+    Artifact& operator=(const Artifact&) = delete;
+    ~Artifact() { if (fd >= 0) ::close(fd); }
 
-std::uintmax_t file_bytes(const std::filesystem::path& p) {
+    bool elf64() const {
+        unsigned char b[20]{};
+        return fd >= 0 && ::pread(fd, b, sizeof b, 0) == sizeof b && b[0] == 0x7f
+            && b[1] == 'E' && b[2] == 'L' && b[3] == 'F' && b[4] == 2 && b[5] == 1
+            && b[18] == 0x3e && b[19] == 0;
+    }
+    bool unchanged() const {
+        struct stat now{};
+        return ::fstat(fd, &now) == 0 && now.st_size == info.st_size
+            && now.st_ctim.tv_sec == info.st_ctim.tv_sec && now.st_ctim.tv_nsec == info.st_ctim.tv_nsec;
+    }
+    // A short read or a concurrent replacement is not evidence of a different build.
+    std::optional<bool> same(const Artifact& other) const {
+        if (fd < 0 || other.fd < 0) return {};
+        bool equal = info.st_size == other.info.st_size;
+        std::array<char, 65536> a, b;
+        for (off_t pos = 0; equal && pos < info.st_size; ) {
+            const auto n = std::min<off_t>(a.size(), info.st_size - pos);
+            if (::pread(fd, a.data(), n, pos) != n || ::pread(other.fd, b.data(), n, pos) != n) return {};
+            equal = std::equal(a.begin(), a.begin() + n, b.begin());
+            pos += n;
+        }
+        if (!unchanged() || !other.unchanged()) return {};
+        return equal;
+    }
+};
+
+struct Bundle {
+    Artifact wrapper, layer, manifest;
+    Bundle(const std::filesystem::path& run, const std::filesystem::path& dir)
+        : wrapper(run), layer(dir / kLayerSo, 256 << 20), manifest(dir / kLayerJson) {}
+    bool complete() const { return wrapper.fd >= 0 && layer.fd >= 0 && manifest.fd >= 0; }
+    bool valid() const { return complete() && layer.elf64(); }
+};
+
+bool safe_integration_dirs(const std::filesystem::path& prefix) {
     std::error_code ec;
-    const auto n = std::filesystem::file_size(p, ec);
-    return ec ? 0 : n;
-}
-
-bool copy_content(const std::filesystem::path& from, const std::filesystem::path& to, std::string& error) {
-    std::error_code ec;
-    const auto src = std::filesystem::weakly_canonical(from, ec);
-    if (ec || !std::filesystem::is_regular_file(src, ec)) {
-        error = "origem ilegível";
-        return false;
-    }
-    std::filesystem::create_directories(to.parent_path(), ec);
-    if (ec) {
-        error = ec.message();
-        return false;
-    }
-    std::filesystem::copy_file(src, to, std::filesystem::copy_options::overwrite_existing, ec);
-    if (ec) {
-        error = ec.message();
-        return false;
+    for (const auto& dir : {prefix, prefix / "native-capture"}) {
+        const auto state = std::filesystem::symlink_status(dir, ec);
+        if (state.type() == std::filesystem::file_type::not_found) return true;
+        if (ec || !std::filesystem::is_directory(state)) return false;
     }
     return true;
+}
+
+// Replace the directory entry, never truncate a mapped layer or follow a destination link.
+bool replace_artifact(const std::filesystem::path& path, mode_t mode, const Artifact* source,
+                      std::string_view text = {}) {
+    auto tmp = path.string() + ".XXXXXX";
+    const int fd = ::mkostemp(tmp.data(), O_CLOEXEC);
+    if (fd < 0) return false;
+    auto write_all = [fd](std::string_view data) {
+        while (!data.empty()) {
+            const auto n = ::write(fd, data.data(), data.size());
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return false;
+            data.remove_prefix(n);
+        }
+        return true;
+    };
+    bool ok = true;
+    if (source) {
+        std::array<char, 65536> buffer;
+        for (off_t pos = 0; ok && pos < source->info.st_size; ) {
+            const auto n = std::min<off_t>(buffer.size(), source->info.st_size - pos);
+            ok = ::pread(source->fd, buffer.data(), n, pos) == n
+                && write_all({buffer.data(), static_cast<std::size_t>(n)});
+            pos += n;
+        }
+        ok = ok && source->unchanged();
+    } else ok = write_all(text);
+    ok = ok && ::fchmod(fd, mode) == 0;
+    if (::close(fd) == 0 && ok && ::rename(tmp.c_str(), path.c_str()) == 0) return true;
+    ::unlink(tmp.c_str());
+    return false;
 }
 
 std::vector<std::string> heroic_config_roots() {
@@ -520,7 +575,8 @@ std::string heroic_integration_prefix() {
     return h.empty() ? std::string{} : h + "/Games/Heroic/perflens";
 }
 
-HeroicIntegration inspect_heroic_integration(std::string_view expected_version) {
+HeroicIntegration inspect_heroic_integration(std::string_view /*expected_version*/,
+                                             std::string_view source_wrapper, std::string_view source_layer_dir) {
     HeroicIntegration r;
     r.prefix = heroic_integration_prefix();
     if (r.prefix.empty()) {
@@ -529,28 +585,42 @@ HeroicIntegration inspect_heroic_integration(std::string_view expected_version) 
     }
     r.wrapper = r.prefix + "/" + kWrapperName;
     r.layer_dir = r.prefix + "/native-capture";
-    {
-        std::ifstream in(std::filesystem::path(r.prefix) / "VERSION");
-        std::getline(in, r.version);
+    if (!safe_integration_dirs(r.prefix)) {
+        r.detail = "Diretório de integração inválido";
+        return r;
     }
-    const bool wrap = readable_file(r.wrapper);
-    const bool bundle = layer_bundle(r.layer_dir);
-    const bool elf = bundle && elf64_x86_64(std::filesystem::path(r.layer_dir) / kLayerSo);
-    r.present = wrap && bundle && elf;
-    const auto want =
-        expected_version.empty() ? std::string(perflens::core::kAppVersion) : std::string(expected_version);
-    r.current = r.present && r.version == want;
-    if (!wrap) {
-        r.detail = "wrapper ausente";
-    } else if (!bundle) {
-        r.detail = "layer ausente";
-    } else if (!elf) {
-        r.detail = "biblioteca incompatível";
-    } else if (!r.current) {
-        r.detail = "versão distinta";
-    } else {
-        r.detail = "pronta";
+    const Artifact version(std::filesystem::path(r.prefix) / "VERSION", 4096);
+    if (version.fd >= 0) {
+        char line[128];
+        const auto n = ::pread(version.fd, line, sizeof line, 0);
+        if (n > 0) r.version.assign(line, std::find(line, line + n, '\n'));
     }
+    const Bundle installed(r.wrapper, r.layer_dir);
+    r.present = installed.complete();
+    if (source_wrapper.empty() || source_layer_dir.empty()) {
+        r.detail = "Componentes locais indisponíveis";
+        return r;
+    }
+    const Bundle build(source_wrapper, source_layer_dir);
+    r.source_available = build.valid();
+    if (!r.source_available || !r.present) {
+        r.detail = !r.source_available ? "Componentes locais indisponíveis" : "Instalação ausente ou incompleta";
+        return r;
+    }
+    const auto wrapper = installed.wrapper.same(build.wrapper);
+    const auto layer = installed.layer.same(build.layer);
+    const auto manifest = installed.manifest.same(build.manifest);
+    if (!wrapper || !layer || !manifest) {
+        r.detail = "Não foi possível comparar os componentes";
+        return r;
+    }
+    const bool executable = installed.wrapper.info.st_mode & S_IXUSR;
+    r.current = *wrapper && executable && *layer && *manifest;
+    r.update_available = !r.current;
+    if (!*wrapper || !executable) r.detail = "Wrapper";
+    if (!*layer) r.detail += r.detail.empty() ? "Layer Vulkan" : ", layer Vulkan";
+    if (!*manifest) r.detail += r.detail.empty() ? "Manifesto" : ", manifesto";
+    if (r.current) r.detail = "Pronta";
     return r;
 }
 
@@ -573,43 +643,36 @@ bool install_heroic_integration(std::string_view source_wrapper, std::string_vie
     }
     const auto src_wrap = std::filesystem::path(source_wrapper);
     const auto src_layer = std::filesystem::path(source_layer_dir);
-    if (!readable_file(src_wrap) || !layer_bundle(src_layer) || !elf64_x86_64(src_layer / kLayerSo)) {
+    if (src_wrap.empty() || src_layer.empty()) {
+        error = "componentes de origem ausentes";
+        return false;
+    }
+    const Bundle build(src_wrap, src_layer);
+    if (!build.valid()) {
         error = "componentes de origem incompletos";
         return false;
     }
     const auto wrap_out = std::filesystem::path(dest) / kWrapperName;
     const auto layer_out = std::filesystem::path(dest) / "native-capture";
-    if (!copy_content(src_wrap, wrap_out, error) || !copy_content(src_layer / kLayerJson, layer_out / kLayerJson, error)
-        || !copy_content(src_layer / kLayerSo, layer_out / kLayerSo, error)) {
-        return false;
-    }
-    std::filesystem::permissions(wrap_out,
-                                 std::filesystem::perms::owner_read | std::filesystem::perms::owner_write
-                                     | std::filesystem::perms::owner_exec | std::filesystem::perms::group_read
-                                     | std::filesystem::perms::group_exec | std::filesystem::perms::others_read
-                                     | std::filesystem::perms::others_exec,
-                                 ec);
-    std::filesystem::permissions(layer_out / kLayerSo,
-                                 std::filesystem::perms::owner_read | std::filesystem::perms::group_read
-                                     | std::filesystem::perms::others_read,
-                                 ec);
-    std::filesystem::permissions(layer_out / kLayerJson,
-                                 std::filesystem::perms::owner_read | std::filesystem::perms::group_read
-                                     | std::filesystem::perms::others_read,
-                                 ec);
-    const auto ver = version.empty() ? std::string(perflens::core::kAppVersion) : std::string(version);
-    {
-        std::ofstream out(std::filesystem::path(dest) / "VERSION", std::ios::binary | std::ios::trunc);
-        if (!out) {
-            error = "falha ao gravar VERSION";
+    for (const auto& dir : {std::filesystem::path(dest), layer_out}) {
+        std::filesystem::create_directory(dir, ec);
+        if (ec || !std::filesystem::is_directory(std::filesystem::symlink_status(dir, ec))) {
+            error = "diretório de integração inválido";
             return false;
         }
-        out << ver << '\n'
-            << "wrapper " << file_bytes(wrap_out) << '\n'
-            << "layer " << file_bytes(layer_out / kLayerSo) << '\n'
-            << "manifest " << file_bytes(layer_out / kLayerJson) << '\n';
     }
-    const auto st = inspect_heroic_integration(ver);
+    const auto ver = version.empty() ? std::string(perflens::core::kAppVersion) : std::string(version);
+    std::ostringstream metadata;
+    metadata << ver << '\n' << "wrapper " << build.wrapper.info.st_size << '\n'
+             << "layer " << build.layer.info.st_size << '\n' << "manifest " << build.manifest.info.st_size << '\n';
+    if (!replace_artifact(layer_out / kLayerSo, 0444, &build.layer)
+        || !replace_artifact(layer_out / kLayerJson, 0444, &build.manifest)
+        || !replace_artifact(wrap_out, 0755, &build.wrapper)
+        || !replace_artifact(std::filesystem::path(dest) / "VERSION", 0644, nullptr, metadata.str())) {
+        error = "falha ao substituir componentes da integração";
+        return false;
+    }
+    const auto st = inspect_heroic_integration(ver, source_wrapper, source_layer_dir);
     if (!st.current) {
         error = st.detail;
         return false;
@@ -630,6 +693,10 @@ bool remove_heroic_integration(std::string& error) {
     std::error_code ec;
     const std::filesystem::path prefix(dest);
     const auto layer = prefix / "native-capture";
+    if (!safe_integration_dirs(prefix)) {
+        error = "diretório de integração inválido";
+        return false;
+    }
     std::filesystem::remove(prefix / kWrapperName, ec);
     std::filesystem::remove(prefix / "VERSION", ec);
     std::filesystem::remove(layer / kLayerJson, ec);

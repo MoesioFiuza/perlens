@@ -1,5 +1,6 @@
 #include "StorageCollector.hpp"
 
+#include "collectors/CollectorCache.hpp"
 #include "collectors/SampleFactory.hpp"
 #include "platform/linux/Parse.hpp"
 #include "platform/linux/Pressure.hpp"
@@ -26,43 +27,9 @@ bool is_virtual_block(std::string_view name) {
 
 } // namespace
 
-void StorageCollector::collect(core::TelemetrySnapshot& snapshot) {
-    const auto mono = snapshot.monotonic_ts;
-    const auto wall = snapshot.wall_ts;
-    const auto put = [&](core::MetricSample sample) { snapshot.samples.insert_or_assign(sample.id, std::move(sample)); };
-
-    struct DiskStat {
-        std::string name;
-        std::uint64_t reads{0};
-        std::uint64_t read_sectors{0};
-        std::uint64_t read_ticks{0};
-        std::uint64_t writes{0};
-        std::uint64_t write_sectors{0};
-        std::uint64_t write_ticks{0};
-        std::uint64_t inflight{0};
-        std::uint64_t io_ticks{0};
-        std::uint64_t weighted{0};
-    };
-    std::unordered_map<std::string, DiskStat> stats;
-    if (const auto text = linuxos::read_file("/proc/diskstats", 256 * 1024)) {
-        std::istringstream stream(*text);
-        std::string line;
-        while (std::getline(stream, line)) {
-            std::istringstream ls(line);
-            unsigned maj = 0, min = 0;
-            DiskStat st;
-            if (!(ls >> maj >> min >> st.name >> st.reads)) {
-                continue;
-            }
-            std::uint64_t merged_r = 0, merged_w = 0;
-            if (!(ls >> merged_r >> st.read_sectors >> st.read_ticks >> st.writes >> merged_w >> st.write_sectors
-                  >> st.write_ticks >> st.inflight >> st.io_ticks >> st.weighted)) {
-                continue;
-            }
-            stats[st.name] = st;
-        }
-    }
-
+void StorageCollector::refresh_inventory() {
+    inventory_.clear();
+    nvme_temperature_paths_.clear();
     std::unordered_map<std::string, std::string> mounts; // device -> mountpoint
     std::unordered_map<std::string, std::string> fstype;
     if (const auto mountinfo = linuxos::read_file("/proc/self/mountinfo", 256 * 1024)) {
@@ -89,20 +56,17 @@ void StorageCollector::collect(core::TelemetrySnapshot& snapshot) {
                 }
             }
         }
+    } else {
+        ++read_failures_;
     }
-
-    double agg_read = 0;
-    double agg_write = 0;
-    bool have_rate = false;
 
     for (const auto& name : linuxos::list_directory("/sys/class/block")) {
         const auto uevent = linuxos::read_file("/sys/class/block/" + name + "/uevent", 4096);
-        std::string devtype = "disk";
-        if (uevent) {
-            if (uevent->find("DEVTYPE=partition") != std::string::npos) {
-                devtype = "partition";
-            }
+        if (!uevent) {
+            ++read_failures_;
+            continue;
         }
+        const std::string devtype = uevent->contains("DEVTYPE=partition") ? "partition" : "disk";
         if (is_virtual_block(name) && devtype == "disk") {
             continue;
         }
@@ -131,6 +95,7 @@ void StorageCollector::collect(core::TelemetrySnapshot& snapshot) {
                 view.used_bytes = total - avail;
                 view.status = core::MetricStatus::Available;
             } else {
+                ++read_failures_;
                 view.status = core::MetricStatus::Error;
                 view.unavailable_reason = "statvfs falhou";
             }
@@ -144,23 +109,75 @@ void StorageCollector::collect(core::TelemetrySnapshot& snapshot) {
         }
 
         if (devtype == "disk") {
-            if (const auto cached = models_.find(name); cached != models_.end()) {
-                view.model = cached->second;
-            } else {
-                if (const auto model = linuxos::read_file("/sys/class/block/" + name + "/device/model", 128)) {
-                    view.model = std::string(linuxos::trim(*model));
-                } else if (name.rfind("nvme", 0) == 0) {
-                    const auto cut = name.find('n', 4);
-                    const auto ctrl = cut == std::string::npos ? name : name.substr(0, cut);
-                    if (const auto model = linuxos::read_file("/sys/class/nvme/" + ctrl + "/model", 128)) {
-                        view.model = std::string(linuxos::trim(*model));
-                    }
+            if (const auto model = linuxos::read_file("/sys/class/block/" + name + "/device/model", 128)) {
+                view.model = std::string(linuxos::trim(*model));
+            } else if (name.starts_with("nvme")) {
+                const auto ctrl = name.substr(0, name.find('n', 4));
+                if (const auto fallback = linuxos::read_file("/sys/class/nvme/" + ctrl + "/model", 128)) {
+                    view.model = std::string(linuxos::trim(*fallback));
                 }
-                models_[name] = view.model;
             }
         }
+        inventory_.push_back(std::move(view));
+    }
+    for (const auto& hw : linuxos::list_directory("/sys/class/hwmon")) {
+        const auto base = std::string("/sys/class/hwmon/") + hw;
+        const auto name = linuxos::read_file(base + "/name", 32);
+        if (!name || linuxos::trim(*name) != "nvme") {
+            continue;
+        }
+        if (const auto link = linuxos::read_symlink((base + "/device").c_str())) {
+            const auto ctrl = link->substr(link->find_last_of('/') + 1);
+            if (ctrl.starts_with("nvme")) {
+                nvme_temperature_paths_[ctrl] = base + "/temp1_input";
+            }
+        }
+    }
+}
 
-        if (const auto st = stats.find(name); st != stats.end() && devtype == "disk") {
+void StorageCollector::collect(core::TelemetrySnapshot& snapshot) {
+    read_failures_ = 0;
+    const auto mono = snapshot.monotonic_ts;
+    const auto wall = snapshot.wall_ts;
+    const auto put = [&](core::MetricSample sample) { snapshot.samples.insert_or_assign(sample.id, std::move(sample)); };
+
+    struct DiskStat {
+        std::uint64_t reads{}, read_sectors{}, read_ticks{};
+        std::uint64_t writes{}, write_sectors{}, write_ticks{};
+        std::uint64_t inflight{}, io_ticks{}, weighted{};
+    };
+    std::unordered_map<std::string, DiskStat> stats;
+    const auto text = linuxos::read_file("/proc/diskstats", 256 * 1024);
+    if (text) {
+        std::istringstream stream(*text);
+        std::string line;
+        while (std::getline(stream, line)) {
+            std::istringstream ls(line);
+            unsigned maj = 0, min = 0;
+            std::string name;
+            DiskStat st;
+            std::uint64_t merged_r = 0, merged_w = 0;
+            if (!(ls >> maj >> min >> name >> st.reads >> merged_r >> st.read_sectors >> st.read_ticks
+                  >> st.writes >> merged_w >> st.write_sectors >> st.write_ticks >> st.inflight
+                  >> st.io_ticks >> st.weighted)) {
+                ++read_failures_;
+                continue;
+            }
+            stats[name] = st;
+        }
+        std::erase_if(previous_, [&](const auto& entry) { return !stats.contains(entry.first); });
+    } else {
+        ++read_failures_;
+    }
+    if (inventory_due(inventory_ts_, mono)) {
+        refresh_inventory();
+    }
+    for (auto view : inventory_) {
+        const auto& name = view.id;
+        if (text && !stats.contains(name)) {
+            continue;
+        }
+        if (const auto st = stats.find(name); st != stats.end()) {
             // Contadores Linux (diskstats): io_ticks e time_in_queue em milissegundos.
             //   throughput = Δsetores * 512 / Δt_s
             //   IOPS = Δcompletas / Δt_s
@@ -172,6 +189,19 @@ void StorageCollector::collect(core::TelemetrySnapshot& snapshot) {
             DiskCounters current;
             current.sectors_read = {st->second.read_sectors, mono, true};
             current.sectors_write = {st->second.write_sectors, mono, true};
+            auto& prev = previous_[name];
+            if (const auto rate = linuxos::rate_per_second(prev.sectors_read, current.sectors_read)) {
+                view.read_bytes_per_s = *rate * 512.0;
+            }
+            if (const auto rate = linuxos::rate_per_second(prev.sectors_write, current.sectors_write)) {
+                view.write_bytes_per_s = *rate * 512.0;
+            }
+            // As partições têm contadores próprios, já incluídos no disco pai.
+            if (view.kind == "partition") {
+                prev = current;
+                snapshot.storage.push_back(std::move(view));
+                continue;
+            }
             current.reads = {st->second.reads, mono, true};
             current.writes = {st->second.writes, mono, true};
             current.read_ticks = {st->second.read_ticks, mono, true};
@@ -179,16 +209,6 @@ void StorageCollector::collect(core::TelemetrySnapshot& snapshot) {
             current.io_ticks = {st->second.io_ticks, mono, true};
             current.weighted = {st->second.weighted, mono, true};
             view.inflight = static_cast<double>(st->second.inflight);
-            auto& prev = previous_[name];
-            if (const auto rate = linuxos::rate_per_second(prev.sectors_read, current.sectors_read)) {
-                view.read_bytes_per_s = *rate * 512.0;
-                have_rate = true;
-                agg_read += view.read_bytes_per_s;
-            }
-            if (const auto rate = linuxos::rate_per_second(prev.sectors_write, current.sectors_write)) {
-                view.write_bytes_per_s = *rate * 512.0;
-                agg_write += view.write_bytes_per_s;
-            }
             if (const auto rate = linuxos::rate_per_second(prev.reads, current.reads)) {
                 view.read_iops = *rate;
             }
@@ -220,28 +240,33 @@ void StorageCollector::collect(core::TelemetrySnapshot& snapshot) {
         snapshot.storage.push_back(std::move(view));
     }
 
-    if (have_rate) {
-        put(make_sample("storage.read_bytes_per_s", agg_read, "B/s", "collector.storage", mono, wall));
-        put(make_sample("storage.write_bytes_per_s", agg_write, "B/s", "collector.storage", mono, wall));
-    } else {
-        put(make_unavailable("storage.read_bytes_per_s", "B/s", "collector.storage",
-                             "Aguardando amostra de referência", core::MetricStatus::Unavailable, mono, wall));
-        put(make_unavailable("storage.write_bytes_per_s", "B/s", "collector.storage",
-                             "Aguardando amostra de referência", core::MetricStatus::Unavailable, mono, wall));
-    }
-
-    if (have_rate) {
-        double agg_riops = 0;
-        double agg_wiops = 0;
+    // Cada contador tem sua própria referência. Nunca publicar uma soma parcial como total.
+    const auto put_total = [&](const char* id, const char* unit, double core::StorageDeviceView::*field) {
+        double total = 0.0;
+        bool available = false;
         for (const auto& device : snapshot.storage) {
-            if (device.kind == "disk") {
-                agg_riops += device.read_iops;
-                agg_wiops += device.write_iops;
+            if (device.kind != "disk") {
+                continue;
             }
+            if (device.*field < 0.0) {
+                available = false;
+                break;
+            }
+            total += device.*field;
+            available = true;
         }
-        put(make_sample("storage.read_iops", agg_riops, "/s", "collector.storage", mono, wall));
-        put(make_sample("storage.write_iops", agg_wiops, "/s", "collector.storage", mono, wall));
-    }
+        if (available) {
+            put(make_sample(id, total, unit, "collector.storage", mono, wall));
+        } else {
+            put(make_unavailable(id, unit, "collector.storage",
+                                 text ? "Aguardando amostra de referência" : "Falha ao ler contadores de disco",
+                                 text ? core::MetricStatus::Unavailable : core::MetricStatus::Error, mono, wall));
+        }
+    };
+    put_total("storage.read_bytes_per_s", "B/s", &core::StorageDeviceView::read_bytes_per_s);
+    put_total("storage.write_bytes_per_s", "B/s", &core::StorageDeviceView::write_bytes_per_s);
+    put_total("storage.read_iops", "/s", &core::StorageDeviceView::read_iops);
+    put_total("storage.write_iops", "/s", &core::StorageDeviceView::write_iops);
 
     if (const auto pressure = linuxos::read_file("/proc/pressure/io", 4096)) {
         const auto psi = linuxos::parse_pressure(*pressure);
@@ -253,26 +278,15 @@ void StorageCollector::collect(core::TelemetrySnapshot& snapshot) {
             put(make_sample("storage.pressure.full.avg10", psi.full_avg10, "%", "collector.storage", mono,
                             wall));
         }
+    } else {
+        ++read_failures_;
     }
 
     std::unordered_map<std::string, double> nvme_temp_by_ctrl;
-    for (const auto& hw : linuxos::list_directory("/sys/class/hwmon")) {
-        const auto base = std::string("/sys/class/hwmon/") + hw;
-        const auto namef = linuxos::read_file(base + "/name", 32);
-        if (!namef || linuxos::trim(*namef) != "nvme") {
-            continue;
-        }
-        const auto link = linuxos::read_symlink((base + "/device").c_str());
-        if (!link) {
-            continue;
-        }
-        const auto slash = link->find_last_of('/');
-        const auto ctrl = slash == std::string::npos ? *link : link->substr(slash + 1);
-        if (ctrl.rfind("nvme", 0) != 0) {
-            continue;
-        }
-        const auto composite = linuxos::read_file(base + "/temp1_input", 32);
+    for (const auto& [ctrl, path] : nvme_temperature_paths_) {
+        const auto composite = linuxos::read_file(path, 32);
         if (!composite) {
+            ++read_failures_;
             continue;
         }
         if (const auto millideg = linuxos::parse_f64(*composite)) {

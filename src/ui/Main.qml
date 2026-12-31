@@ -125,7 +125,7 @@ ApplicationWindow {
             visible: root.wideOverview && kaleido.progress < 0.4
             anchors.horizontalCenter: parent.horizontalCenter
             y: kaleido.heroSize + 10
-            text: telemetry.hostname + "  ·  " + telemetry.uptime + "  ·  " + telemetry.intervalMs + " ms"
+            text: telemetry.hostname + "  ·  " + telemetry.uptime
             color: Theme.textSecondary
             font.family: Theme.fontMono
             font.pixelSize: 11

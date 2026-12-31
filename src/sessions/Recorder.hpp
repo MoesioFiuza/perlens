@@ -17,8 +17,8 @@
 #include <stop_token>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
-#include <variant>
 #include <vector>
 
 namespace perflens::sessions {
@@ -43,7 +43,17 @@ public:
     void ingest(const core::TelemetrySnapshot& snapshot,
                 const std::vector<diagnostics::DiagnosticRecord>& diagnostics,
                 const std::vector<temporal::TemporalEvent>& events);
-    void ingest_derived(std::vector<PersistSample> samples);
+    struct DerivedSample {
+        std::int64_t at_ns;
+        PersistSample sample;
+    };
+    struct RecordingPoint {
+        std::string origin, session;
+        std::uint64_t generation;
+        std::int64_t at_ns;
+    };
+    [[nodiscard]] std::optional<RecordingPoint> recording_point(std::string_view origin, std::int64_t at_ns) const;
+    void ingest_derived(const RecordingPoint& point, std::vector<DerivedSample> samples);
     bool ingest_frames(std::vector<FrameObservation> observations, std::vector<ProducerRecord> producers = {});
 
     [[nodiscard]] RecorderState state() const;
@@ -62,36 +72,47 @@ private:
         PersistMarker marker{};
         std::string reason{};
     };
-    using Item = std::variant<PersistSnapshot, Control>;
+    struct QueuedSnapshot {
+        PersistSnapshot snapshot;
+        std::uint64_t bytes;
+    };
 
     void writer_loop(std::stop_token stop);
-    void enqueue(Item item, bool droppable);
-    [[nodiscard]] PersistSnapshot compact(const core::TelemetrySnapshot& snapshot,
-                                          const std::vector<diagnostics::DiagnosticRecord>& diagnostics,
-                                          const std::vector<temporal::TemporalEvent>& events);
+    void enqueue_control(Control control);
+    bool enqueue_locked(PersistSnapshot&& snapshot, std::uint64_t bytes);
+    void update_queue_locked();
+    [[nodiscard]] static PersistSnapshot compact(const core::TelemetrySnapshot& snapshot,
+                                                 const std::vector<diagnostics::DiagnosticRecord>& diagnostics,
+                                                 const std::vector<temporal::TemporalEvent>& events,
+                                                 std::int64_t origin_ns);
     void filter_redundant(PersistSnapshot& packed);
     void check_budgets();
     void sample_writer_costs(PersistenceStats& st);
-    void drain_snapshots(std::deque<Item>& snaps, std::string& error);
+    [[nodiscard]] bool drain_snapshots(std::vector<PersistSnapshot>& batch, std::string& error);
 
     bool demonstration_{false};
     SessionStore store_;
     RecorderState state_{RecorderState::Idle};
     SessionSummary current_{};
     std::int64_t origin_ns_{0};
+    std::uint64_t recording_generation_{};
+    std::int64_t segment_start_ns_{}, last_telemetry_ns_{};
     std::uint64_t frame_epoch_{}, frame_floor_ns_{};
-    bool frame_accepting_{false};
+    bool accepting_{false};
+    bool stopping_{false};
     std::set<std::pair<std::uint32_t, std::uint64_t>> announced_producers_;
     std::set<std::pair<std::uint32_t, std::uint64_t>> identified_producers_;
     PersistenceStats stats_{};
+    std::mutex lifecycle_mutex_;
     mutable std::mutex mutex_;
     std::condition_variable cv_;
-    std::deque<Item> samples_;
+    std::deque<QueuedSnapshot> samples_;
     std::deque<Control> controls_;
     std::jthread writer_;
     mutable std::unordered_map<std::string, std::string> last_diag_life_;
     std::unordered_map<std::string, std::int64_t> last_diag_updated_;
-    std::unordered_map<std::string, std::int64_t> last_event_end_;
+    using EventState = std::tuple<std::int64_t, bool, double, std::string>;
+    std::unordered_map<std::string, EventState> last_events_;
     std::int64_t pending_dropped_{0};
     std::uint64_t queue_bytes_{0};
     std::int64_t last_rel_ns_{0};

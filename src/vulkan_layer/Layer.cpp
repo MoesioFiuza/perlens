@@ -5,10 +5,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <cstdlib>
+#include <chrono>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
-#include <sys/socket.h>
 #include <thread>
 #include <vector>
 
@@ -19,6 +19,7 @@
 namespace {
 using namespace perflens::frames;
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+static_assert(std::atomic<unsigned>::is_always_lock_free);
 struct Instance {
     void* key;
     VkInstance handle;
@@ -37,7 +38,7 @@ struct Queue {
     VkQueue handle;
     VkDevice device;
     std::uint64_t id;
-    std::atomic<std::uint64_t> seq{}, lost{}, send_ns{}, intercept_ns{};
+    std::atomic<std::uint64_t> seq{}, lost{}, send_ns{}, intercept_ns{}, published_generation{};
 };
 struct Swap {
     VkDevice device;
@@ -76,73 +77,102 @@ struct Registry {
 };
 Registry registry;
 std::atomic<std::uint64_t> ids{1};
-std::mutex producer_init;
-std::atomic<int> socket_fd{-1};
-std::atomic<bool> disconnected{};
-std::atomic<bool> mark_reconnect{};
-std::atomic<std::uint64_t> last_reconnect_ns{};
-std::atomic<std::uint64_t> process_ticks{};
-std::atomic<pid_t> producer_pid{};
-std::mutex retire_mu;
-std::vector<int> retired_fds;
 
-void retire_fd(int fd) {
-    if (fd < 0) return;
-    ::shutdown(fd, SHUT_RDWR);
-    std::lock_guard lock(retire_mu);
-    retired_fds.push_back(fd);
-    while (retired_fds.size() > 4) {
-        ::close(retired_fds.front());
-        retired_fds.erase(retired_fds.begin());
+class Producer {
+    const pid_t owner = ::getpid();
+    std::mutex lifecycle;
+    unsigned instances{};
+    std::unique_ptr<std::jthread> worker;
+    std::atomic<bool> ready{};
+
+    // Only the worker opens, replaces and closes sockets. Zero stops admission.
+    std::atomic<std::uint64_t> generation{};
+    std::atomic<unsigned> users{};
+    std::uint64_t serial{}, process_ticks{};
+    int fd{-1};
+
+    void retire() noexcept {
+        generation.store(0);
+        while (users.load() != 0) std::this_thread::yield();
+        if (fd >= 0) ::close(fd);
+        fd = -1;
     }
-}
 
-struct CloseSocket {
-    ~CloseSocket() {
-        if (const int fd = socket_fd.exchange(-1); fd >= 0) ::close(fd);
-        std::lock_guard lock(retire_mu);
-        for (int fd : retired_fds) ::close(fd);
-        retired_fds.clear();
+    void connect_once() noexcept {
+        if (!process_ticks) process_ticks = process_start(owner);
+        if (!process_ticks) return;
+        fd = connect_producer(env_or_default_socket());
+        if (fd >= 0) generation.store(++serial);
     }
-} close_socket;
 
-bool try_connect(bool after_drop) {
-    const auto pid = ::getpid();
-    const auto ticks = process_start(pid);
-    if (!ticks) return false;
-    const auto fd = connect_producer(env_or_default_socket());
-    if (fd < 0) return false;
-    producer_pid.store(pid, std::memory_order_relaxed);
-    process_ticks.store(ticks, std::memory_order_relaxed);
-    const int old = socket_fd.exchange(fd, std::memory_order_acq_rel);
-    if (old >= 0) retire_fd(old);
-    disconnected.store(false, std::memory_order_relaxed);
-    if (after_drop) mark_reconnect.store(true, std::memory_order_relaxed);
-    return true;
-}
+    void run(std::stop_token stop) noexcept {
+        connect_once();
+        ready.store(true);
+        ready.notify_one();
+        try {
+            std::mutex mutex;
+            std::condition_variable_any timer;
+            std::unique_lock lock(mutex);
+            while (!stop.stop_requested()) {
+                timer.wait_for(lock, stop, std::chrono::seconds(1), [] { return false; });
+                if (stop.stop_requested()) break;
+                if (generation.load() != 0) continue;
+                retire();
+                connect_once();
+            }
+        } catch (...) {} // A failed timer disables capture, never the application.
+        retire();
+    }
 
-void setup() {
-    std::lock_guard lock(producer_init);
-    if (socket_fd.load(std::memory_order_acquire) >= 0 && !disconnected.load(std::memory_order_relaxed)) return;
-    const int stale = socket_fd.exchange(-1, std::memory_order_acq_rel);
-    if (stale >= 0) retire_fd(stale);
-    try_connect(false);
-}
+public:
+    ~Producer() {
+        // A fork child inherits the object but not the service thread.
+        if (::getpid() != owner) (void)worker.release();
+        else worker.reset(); // request_stop + join before destroying shared state
+    }
 
-void maybe_reconnect() {
-    if (socket_fd.load(std::memory_order_acquire) >= 0 && !disconnected.load(std::memory_order_relaxed)) return;
-    const auto now = monotonic_ns();
-    auto last = last_reconnect_ns.load(std::memory_order_relaxed);
-    if (last && now > last && now - last < 1'000'000'000ull) return;
-    if (!last_reconnect_ns.compare_exchange_strong(last, now, std::memory_order_relaxed)) return;
-    std::unique_lock lock(producer_init, std::try_to_lock);
-    if (!lock) return;
-    if (socket_fd.load(std::memory_order_acquire) >= 0 && !disconnected.load(std::memory_order_relaxed)) return;
-    const bool drop = disconnected.load(std::memory_order_relaxed);
-    const int old = socket_fd.exchange(-1, std::memory_order_acq_rel);
-    if (old >= 0) retire_fd(old);
-    try_connect(drop || old >= 0);
-}
+    void setup() {
+        if (::getpid() != owner) return;
+        std::lock_guard lock(lifecycle);
+        ++instances;
+        if (worker) return;
+        ready.store(false);
+        worker = std::make_unique<std::jthread>([this](std::stop_token stop) { run(stop); });
+        ready.wait(false); // Only instance creation waits for the initial attempt.
+    }
+
+    void release_instance() {
+        if (::getpid() != owner) return;
+        std::lock_guard lock(lifecycle);
+        if (instances && --instances == 0) worker.reset();
+    }
+
+    std::uint64_t active_generation() const noexcept {
+        const auto current = generation.load();
+        return current && ::getpid() == owner ? current : 0;
+    }
+
+    bool send(std::uint64_t expected, Queue& stream, Present& msg) noexcept {
+        // Sequential consistency orders entry and revalidation against retire().
+        // A delayed driver return cannot use a recycled fd, even with the same number.
+        ++users;
+        bool sent = false;
+        if (generation.load() == expected) {
+            msg.pid = static_cast<std::uint32_t>(owner);
+            msg.process_start = process_ticks;
+            const auto previous = stream.published_generation.load(std::memory_order_relaxed);
+            if (previous && previous != expected) msg.flags |= reconnect;
+            sent = publish(fd, msg);
+            if (sent) stream.published_generation.store(expected, std::memory_order_relaxed);
+            else if (errno == ECONNREFUSED || errno == ENOTCONN || errno == EPIPE || errno == ENOENT
+                     || errno == ECONNRESET || errno == EDESTADDRREQ)
+                generation.store(0);
+        }
+        --users;
+        return sent;
+    }
+} producer;
+
 template<class T> void* key(T handle) { return handle ? *reinterpret_cast<void* const*>(handle) : nullptr; }
 Instance find_instance(void* k) {
     Registry::Read r(registry);
@@ -189,7 +219,7 @@ ENTRY VkResult CALL create_instance(const VkInstanceCreateInfo* info, const VkAl
         *out = VK_NULL_HANDLE;
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
-    try { setup(); } catch (...) {} // Capture is optional; dispatch is not.
+    try { producer.setup(); } catch (...) {} // Capture is optional; dispatch is not.
     return rc;
 }
 
@@ -201,6 +231,7 @@ ENTRY void CALL destroy_instance(VkInstance instance, const VkAllocationCallback
         registry.change([&](Dispatch& d) { std::erase_if(d.instances, [&](auto& i) { return i.id == entry.id; }); });
     } catch (...) {} // Newest entries take precedence if an address is reused after OOM.
     next(instance, a);
+    try { producer.release_instance(); } catch (...) {}
 }
 
 ENTRY VkResult CALL create_device(VkPhysicalDevice physical, const VkDeviceCreateInfo* info,
@@ -290,18 +321,14 @@ ENTRY void CALL destroy_swap(VkDevice d, VkSwapchainKHR s, const VkAllocationCal
 }
 
 ENTRY VkResult CALL present(VkQueue q, const VkPresentInfoKHR* info) noexcept {
-    if (socket_fd.load(std::memory_order_acquire) < 0 || disconnected.load(std::memory_order_relaxed))
-        maybe_reconnect();
-    const int fd = socket_fd.load(std::memory_order_acquire);
-    const bool active = fd >= 0 && !disconnected.load(std::memory_order_relaxed)
-        && producer_pid.load(std::memory_order_relaxed) == ::getpid();
+    const auto generation = producer.active_generation();
     // Measure the full hook on roughly 1/64 calls per presenting thread.
     thread_local unsigned ticks{};
-    const bool sample = active && (++ticks % 64 == 1);
+    const bool sample = generation && (++ticks % 64 == 1);
     const auto intercept_begin = sample ? monotonic_ns() : 0;
     const auto device = find_device(key(q));
     if (!device.present) return VK_ERROR_INITIALIZATION_FAILED;
-    if (!active) return device.present(q, info);
+    if (!generation) return device.present(q, info);
     Present msg;
     Queue* stream = nullptr; // Device destruction is externally synchronized with use of its queues.
     {
@@ -327,8 +354,6 @@ ENTRY VkResult CALL present(VkQueue q, const VkPresentInfoKHR* info) noexcept {
     const auto rc = device.present(q, info);
     msg.return_ns = monotonic_ns();
     msg.result = rc;
-    msg.pid = static_cast<std::uint32_t>(producer_pid.load(std::memory_order_relaxed));
-    msg.process_start = process_ticks.load(std::memory_order_relaxed);
     msg.instance = device.instance;
     msg.device = device.id;
     msg.queue = stream->id;
@@ -343,12 +368,8 @@ ENTRY VkResult CALL present(VkQueue q, const VkPresentInfoKHR* info) noexcept {
         msg.previous_intercept_ns = stream->intercept_ns.load(std::memory_order_relaxed);
     }
     const auto begin = sample ? monotonic_ns() : 0;
-    if (mark_reconnect.exchange(false, std::memory_order_relaxed)) msg.flags |= reconnect;
-    if (!publish(fd, msg)) {
-        if (errno == ECONNREFUSED || errno == ENOTCONN || errno == EPIPE || errno == ENOENT)
-            disconnected.store(true, std::memory_order_relaxed);
+    if (!producer.send(generation, *stream, msg))
         stream->lost.fetch_add(1, std::memory_order_relaxed);
-    }
     if (sample) {
         const auto end = monotonic_ns();
         stream->send_ns.store(end - begin, std::memory_order_relaxed);

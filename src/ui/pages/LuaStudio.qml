@@ -9,6 +9,14 @@ Item {
     id: root
     anchors.fill: parent
     focus: true
+    palette.button: Theme.surface
+    palette.buttonText: Theme.text
+    palette.base: Theme.surface
+    palette.text: Theme.text
+    palette.window: Theme.surface
+    palette.windowText: Theme.text
+    palette.highlight: Theme.hover
+    palette.highlightedText: Theme.text
 
     property bool confirmDelete: false
     property string findText: ""
@@ -17,6 +25,31 @@ Item {
     property string libFilter: ""
     property bool consoleCollapsed: false
     property bool editorLocked: true
+    readonly property bool windowed: luaStudio.dataSource === "window"
+    readonly property bool historical: windowed || luaStudio.dataSource === "session"
+    readonly property string activeSource: telemetry.demonstration ? "demo" : "live"
+    readonly property var recordings: (session.library || []).slice()
+        .filter(row => row.origin === root.activeSource)
+        .map(row => ({ id: row.id, endNs: row.lastSampleNs,
+                        label: row.name + " · " + new Date(row.startedUnix * 1000).toLocaleString(Qt.locale(), Locale.ShortFormat) }))
+    readonly property bool hasScript: luaStudio.currentId.length > 0
+    readonly property bool canRun: hasScript && !luaStudio.evalBusy
+        && (!historical || (luaStudio.sessionId.length > 0 && recording.currentIndex >= 0
+                            && recording.currentValue === luaStudio.sessionId && (!windowed || endMs.value > startMs.value)))
+
+    function run() {
+        if (root.windowed) root.forceActiveFocus()
+        if (!canRun) return
+        if (historical) luaStudio.runHistorical()
+        else luaStudio.runManual()
+    }
+
+    function provenance(row) {
+        const origin = row.origin === "demo" ? qsTr("Demo") : qsTr("Live")
+        if (row.source === "window" || row.source === "session")
+            return qsTr("Reprodução · %1 · %2").arg(origin).arg(Format.measure(row.at / 1e9, "s", 3))
+        return origin + " · " + (row.sampledAtMs ? Qt.formatTime(new Date(row.sampledAtMs), "hh:mm:ss.zzz") : "—")
+    }
 
     function scriptsOf(kind) {
         const all = luaStudio.library || []
@@ -70,23 +103,16 @@ Item {
                 font.capitalization: Font.AllUppercase
             }
             Text {
-                text: luaStudio.isolationOk ? I18n.isolated
-                      : (I18n.execBlocked + " · " + (luaStudio.isolationDetail || I18n.workerWaiting))
-                color: luaStudio.isolationOk ? Theme.contrast : Theme.accent
+                Layout.fillWidth: true
+                elide: Text.ElideRight
+                text: luaStudio.evalBusy ? I18n.evalBusy : (luaStudio.isolationOk ? I18n.isolated : I18n.execBlocked)
+                color: luaStudio.evalBusy ? Theme.textSecondary : (luaStudio.isolationOk ? Theme.contrast : Theme.warning)
                 font.family: Theme.fontMono
                 font.pixelSize: Theme.meta
             }
-            Text {
-                visible: luaStudio.evalBusy
-                text: I18n.evalBusy
-                color: Theme.accent
-                font.family: Theme.fontMono
-                font.pixelSize: Theme.meta
-            }
-            Item { Layout.fillWidth: true }
-            GeometricButton { text: I18n.validate; compact: true; enabled: !luaStudio.evalBusy; onActivated: luaStudio.validate() }
-            GeometricButton { text: I18n.run; compact: true; enabled: !luaStudio.evalBusy; onActivated: luaStudio.runManual() }
-            GeometricButton { text: I18n.historical; compact: true; enabled: !luaStudio.evalBusy; onActivated: luaStudio.runHistorical() }
+            GeometricButton { text: qsTr("Tentar novamente"); compact: true; visible: !luaStudio.evalBusy && !luaStudio.isolationOk; onActivated: luaStudio.probeWorker() }
+            GeometricButton { text: I18n.validate; compact: true; enabled: root.hasScript && !luaStudio.evalBusy; onActivated: luaStudio.validate() }
+            GeometricButton { text: I18n.run; compact: true; enabled: root.canRun; onActivated: root.run() }
             GeometricButton { text: I18n.cancel; compact: true; enabled: luaStudio.evalBusy; onActivated: luaStudio.cancel() }
             GeometricButton { text: I18n.close; compact: true; onActivated: luaStudio.open = false }
         }
@@ -454,41 +480,73 @@ Item {
                             Layout.fillHeight: true
                             clip: true
                             model: luaStudio.console
+                            onCountChanged: positionViewAtEnd()
                             delegate: Text {
                                 width: ListView.view.width
-                                wrapMode: Text.WordWrap
+                                textFormat: Text.PlainText
+                                wrapMode: Text.Wrap
                                 text: modelData.kind + "  " + modelData.text
-                                color: modelData.kind === "error" || modelData.kind === "timeout" || modelData.kind === "breaker" ? Theme.accent : Theme.text
+                                color: modelData.kind === "warn" ? Theme.warning
+                                     : (modelData.kind === "error" || modelData.kind === "timeout" || modelData.kind === "breaker" ? Theme.error : Theme.text)
                                 font.family: Theme.fontMono
                                 font.pixelSize: 11
                             }
                         }
                         ListView {
+                            id: resultsView
                             visible: !root.consoleCollapsed && root.bottomTab === 1
                             Layout.fillWidth: true
                             Layout.fillHeight: true
                             clip: true
                             model: luaStudio.derivedMetrics
+                            Text {
+                                visible: resultsView.count === 0
+                                text: luaStudio.evalBusy ? I18n.evalBusy : qsTr("Sem métricas derivadas")
+                                color: Theme.textSecondary
+                                font.family: Theme.fontUi
+                                font.pixelSize: Theme.meta
+                            }
                             delegate: Text {
                                 width: ListView.view.width
+                                textFormat: Text.PlainText
+                                wrapMode: Text.Wrap
                                 text: Format.metricName(modelData.id, modelData.name || qsTr("Métrica do script"))
                                       + "  " + Format.measure(modelData.value, modelData.unit, 3)
+                                      + "  ·  " + root.provenance(modelData)
                                 color: Theme.text
                                 font.family: Theme.fontMono
                                 font.pixelSize: 11
                             }
                         }
                         ListView {
+                            id: diagnosticsView
                             visible: !root.consoleCollapsed && root.bottomTab === 2
                             Layout.fillWidth: true
                             Layout.fillHeight: true
                             clip: true
                             model: luaStudio.customDiagnostics
+                            Text {
+                                visible: diagnosticsView.count === 0
+                                text: luaStudio.evalBusy ? I18n.evalBusy : qsTr("Sem diagnósticos do script")
+                                color: Theme.textSecondary
+                                font.family: Theme.fontUi
+                                font.pixelSize: Theme.meta
+                            }
                             delegate: Column {
                                 width: ListView.view.width
-                                Text { text: modelData.title; color: Theme.text; font.family: Theme.fontUi; font.pixelSize: 12; wrapMode: Text.WordWrap; width: parent.width }
+                                Text { text: modelData.title + " · " + root.provenance(modelData); textFormat: Text.PlainText; color: Theme.text; font.family: Theme.fontUi; font.pixelSize: 12; wrapMode: Text.Wrap; width: parent.width }
+                                Text {
+                                    width: parent.width
+                                    textFormat: Text.PlainText
+                                    text: [modelData.observation, modelData.hypothesis, modelData.limitations].filter(Boolean).join("\n")
+                                    color: Theme.textSecondary
+                                    font.family: Theme.fontUi
+                                    font.pixelSize: Theme.meta
+                                    wrapMode: Text.Wrap
+                                }
                                 Text {
                                     text: (modelData.evidence || []).join(" · ")
+                                    textFormat: Text.PlainText
                                     color: Theme.textSecondary
                                     font.family: Theme.fontMono
                                     font.pixelSize: 11
@@ -496,7 +554,8 @@ Item {
                                     width: parent.width
                                     MouseArea {
                                         anchors.fill: parent
-                                        onClicked: telemetry.inspectEvidence(modelData.evidence || [], 0, 60)
+                                        enabled: modelData.source === root.activeSource
+                                        onClicked: telemetry.inspectEvidence(modelData.evidence || [], modelData.at, 60)
                                     }
                                 }
                             }
@@ -506,10 +565,11 @@ Item {
                             Layout.fillWidth: true
                             Layout.fillHeight: true
                             clip: true
-                            model: luaStudio.console
+                            model: luaStudio.console.slice().filter(row => row.kind === "ok")
                             delegate: Text {
                                 width: ListView.view.width
-                                visible: modelData.kind === "ok"
+                                wrapMode: Text.Wrap
+                                textFormat: Text.PlainText
                                 text: modelData.text
                                 color: Theme.textSecondary
                                 font.family: Theme.fontMono
@@ -526,7 +586,17 @@ Item {
             Layout.fillWidth: true
             expanded: false
             Text {
-                width: parent.width
+                Layout.fillWidth: true
+                visible: !luaStudio.isolationOk && !luaStudio.evalBusy
+                text: luaStudio.isolationDetail || I18n.workerWaiting
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                color: Theme.warning
+                font.family: Theme.fontMono
+                font.pixelSize: Theme.meta
+            }
+            Text {
+                Layout.fillWidth: true
                 wrapMode: Text.WordWrap
                 text: qsTr("CPU %1 · Memória %2 · Processo isolado %3 · IPC %4 · Execução %5")
                       .arg(Format.measure(luaStudio.runtime.mainCpu, "%"))
@@ -544,49 +614,124 @@ Item {
             Layout.fillWidth: true
             spacing: Theme.space8
             ComboBox {
-                model: [{id: "live", label: I18n.live}, {id: "demo", label: I18n.demonstration},
-                        {id: "session", label: qsTr("Sessão")}, {id: "window", label: qsTr("Janela atual")}]
+                Accessible.name: qsTr("Fonte do script")
+                Layout.preferredWidth: 190
+                model: [{id: root.activeSource, label: telemetry.demonstration ? qsTr("Demo · 60 s") : qsTr("Live · 60 s")},
+                        {id: "session", label: qsTr("Sessão completa")}, {id: "window", label: qsTr("Intervalo da sessão")}]
                 textRole: "label"
                 valueRole: "id"
-                currentIndex: Math.max(0, indexOfValue(luaStudio.dataSource))
+                currentIndex: root.windowed ? 2 : (root.historical ? 1 : 0)
                 onActivated: luaStudio.dataSource = currentValue
                 font.family: Theme.fontMono
                 font.pixelSize: 11
             }
-            TextField {
-                visible: luaStudio.dataSource === "session"
-                placeholderText: qsTr("ID da sessão")
-                text: luaStudio.sessionId
-                onEditingFinished: luaStudio.sessionId = text
+            ComboBox {
+                id: recording
+                visible: root.historical
+                Layout.fillWidth: true
+                Layout.minimumWidth: 160
+                Accessible.name: qsTr("Sessão gravada")
+                model: root.recordings
+                textRole: "label"
+                valueRole: "id"
+                enabled: count > 0
+                currentIndex: root.recordings.findIndex(row => row.id === luaStudio.sessionId)
+                displayText: count === 0 ? qsTr("Sem sessões") : (currentIndex < 0 ? qsTr("Selecione uma sessão") : currentText)
+                onActivated: index => {
+                    luaStudio.sessionId = root.recordings[index].id
+                    luaStudio.windowStartNs = 0
+                    luaStudio.windowEndNs = Math.ceil(root.recordings[index].endNs / 1e6) * 1e6
+                }
                 font.family: Theme.fontMono
-                color: Theme.text
-                Layout.preferredWidth: 160
-                background: Rectangle { color: Theme.surface; border.color: Theme.structure }
+                font.pixelSize: Theme.meta
+            }
+            RowLayout {
+                visible: root.windowed && recording.currentIndex >= 0
+                Text {
+                    text: qsTr("Início (ms)")
+                    color: Theme.text
+                    font.family: Theme.fontUi
+                    font.pixelSize: Theme.meta
+                }
+                SpinBox {
+                    id: startMs
+                    Layout.preferredWidth: 154
+                    Accessible.name: qsTr("Início em milissegundos")
+                    editable: true
+                    from: 0
+                    to: 2147483647
+                    value: Math.floor(luaStudio.windowStartNs / 1e6)
+                    onValueModified: luaStudio.windowStartNs = value * 1e6
+                }
+                Text {
+                    text: qsTr("Fim (ms)")
+                    color: endMs.value > startMs.value ? Theme.text : Theme.warning
+                    font.family: Theme.fontUi
+                    font.pixelSize: Theme.meta
+                }
+                SpinBox {
+                    id: endMs
+                    Layout.preferredWidth: 154
+                    Accessible.name: qsTr("Fim em milissegundos")
+                    editable: true
+                    from: 0
+                    to: 2147483647
+                    value: Math.ceil(luaStudio.windowEndNs / 1e6)
+                    onValueModified: luaStudio.windowEndNs = value * 1e6
+                }
+            }
+            Text {
+                visible: root.historical && (!root.windowed || recording.currentIndex < 0)
+                text: telemetry.demonstration ? qsTr("Demo · Somente leitura") : qsTr("Live · Somente leitura")
+                color: Theme.textSecondary
+                font.family: Theme.fontUi
+                font.pixelSize: Theme.meta
             }
             GeometricButton {
+                visible: !root.historical
                 text: luaStudio.integrateDiagnostics ? I18n.integrateDiag : I18n.isolateDiag
                 compact: true
                 onActivated: luaStudio.integrateDiagnostics = !luaStudio.integrateDiagnostics
             }
             GeometricButton {
+                visible: !root.historical
                 text: luaStudio.persistDerived ? I18n.persistOn : I18n.persistOff
                 compact: true
                 checked: luaStudio.persistDerived
                 onActivated: luaStudio.persistDerived = !luaStudio.persistDerived
             }
         }
+        Text {
+            visible: root.windowed && recording.currentIndex >= 0
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            text: endMs.value <= startMs.value ? qsTr("Escolha um fim posterior ao início.")
+                : (telemetry.demonstration ? qsTr("Demo · Somente leitura") : qsTr("Live · Somente leitura"))
+            color: endMs.value <= startMs.value ? Theme.warning : Theme.textSecondary
+            font.family: Theme.fontUi
+            font.pixelSize: Theme.meta
+        }
     }
 
     Connections {
         target: luaStudio
         function onCurrentChanged() { root.applyEditor() }
-        function onOpenChanged() { if (luaStudio.open) { luaStudio.probeWorker(); root.applyEditor() } }
+        function onOpenChanged() { if (luaStudio.open) root.applyEditor() }
+        function onConsoleChanged() {
+            const rows = luaStudio.console
+            if (!rows.length) return
+            const kind = rows[rows.length - 1].kind
+            if (kind === "error" || kind === "timeout" || kind === "breaker" || kind === "warn") {
+                root.consoleCollapsed = false
+                root.bottomTab = 0
+            }
+        }
     }
 
     Component.onCompleted: Qt.callLater(applyEditor)
 
     Shortcut { sequences: ["Ctrl+S"]; onActivated: luaStudio.save() }
-    Shortcut { sequences: ["Ctrl+Return"]; onActivated: luaStudio.runManual() }
+    Shortcut { sequences: ["Ctrl+Return"]; enabled: root.canRun; onActivated: root.run() }
     Shortcut { sequences: ["Ctrl+F"]; onActivated: findField.forceActiveFocus() }
     Shortcut { sequences: ["Ctrl+Z"]; onActivated: editor.undo() }
     Shortcut { sequences: ["Ctrl+Shift+Z"]; onActivated: editor.redo() }

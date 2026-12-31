@@ -1,26 +1,18 @@
 #include "LinuxTelemetryProvider.hpp"
 
+#include "collectors/CollectorCache.hpp"
 #include "collectors/SampleFactory.hpp"
+#include "collectors/processes/ProcStat.hpp"
 #include "platform/linux/Parse.hpp"
 #include "platform/linux/ReadFile.hpp"
-#include "platform/linux/SystemIdentity.hpp"
 
-#include <cstdlib>
-#include <dirent.h>
-#include <fstream>
 #include <unistd.h>
 
 namespace perflens::collectors {
 namespace linuxos = perflens::platform::linuxos;
+using namespace std::chrono_literals;
 
 namespace {
-
-void replay_samples(core::TelemetrySnapshot& snapshot, const std::vector<core::MetricSample>& cached) {
-    for (auto sample : cached) {
-        sample.freshness = core::ObservationFreshness::Reused;
-        snapshot.samples.insert_or_assign(sample.id, std::move(sample));
-    }
-}
 
 void stash_source(const core::TelemetrySnapshot& snapshot, std::vector<core::MetricSample>& cache,
                   std::string_view source) {
@@ -29,28 +21,24 @@ void stash_source(const core::TelemetrySnapshot& snapshot, std::vector<core::Met
         if (sample.source == source) {
             cache.push_back(sample);
         }
-        (void)id;
     }
+}
+
+std::optional<std::uint64_t> self_counter(const char* path, std::string_view key) {
+    const auto text = linuxos::read_file(path, 8192);
+    return text ? proc::counter(*text, key) : std::nullopt;
 }
 
 } // namespace
 
 void LinuxTelemetryProvider::set_graphic_profile(bool enabled) {
-    if (graphic_ == enabled) {
-        return;
+    requested_graphic_.store(enabled, std::memory_order_relaxed);
+}
+
+void LinuxTelemetryProvider::set_monitored_processes(std::vector<std::pair<std::uint32_t, std::uint64_t>> monitored) {
+    if (processes_.set_monitored_processes(std::move(monitored))) {
+        clocks_.erase("processes");
     }
-    graphic_ = enabled;
-    last_cpu_ts_ = {};
-    last_gpu_ts_ = {};
-    last_vram_ts_ = {};
-    last_thermal_ts_ = {};
-    last_memory_ts_ = {};
-    last_storage_ts_ = {};
-    last_network_ts_ = {};
-    last_sensors_ts_ = {};
-    last_processes_ts_ = {};
-    last_policy_ts_ = {};
-    last_link_ts_ = {};
 }
 
 core::CollectorCapabilities LinuxTelemetryProvider::capabilities() const {
@@ -64,279 +52,198 @@ core::CollectorCapabilities LinuxTelemetryProvider::capabilities() const {
     return caps;
 }
 
-bool LinuxTelemetryProvider::due(const std::chrono::steady_clock::time_point& last, std::chrono::milliseconds period,
-                                 std::chrono::steady_clock::time_point now) const {
-    if (last.time_since_epoch().count() == 0 || now - last + std::chrono::milliseconds{20} >= period) {
-        return true;
-    }
-    return false;
-}
-
 core::TelemetrySnapshot LinuxTelemetryProvider::collect() {
-    ++tick_;
     const auto t0 = std::chrono::steady_clock::now();
+    const bool requested = graphic_profile();
+    const bool changed = requested != graphic_;
+    graphic_ = requested;
     core::TelemetrySnapshot snapshot;
-    snapshot.monotonic_ts = t0;
-    snapshot.wall_ts = std::chrono::system_clock::now();
     snapshot.capabilities = capabilities();
     snapshot.collection_state = "live";
     snapshot.collection_detail = graphic_ ? "Somente leitura · perfil gráfico" : "Somente leitura";
-    snapshot.interval = graphic_ ? std::chrono::milliseconds{250} : std::chrono::milliseconds{1000};
+    snapshot.interval = graphic_ ? 250ms : 1000ms;
 
-    auto timed = [&](const char* id, bool run, auto&& fn, int failures = 0) {
-        core::CollectorTiming timing;
+    // Schedule against one cycle start, but timestamp each group at its own read.
+    auto timed = [&](std::string_view id, std::chrono::milliseconds period, auto&& read) {
+        auto& clock = clocks_[id];
+        auto& timing = snapshot.stats.collectors.emplace_back();
         timing.id = id;
-        timing.ran = run;
-        if (!run) {
-            snapshot.stats.collectors.push_back(timing);
-            return;
+        timing.ran = clock.cycle == std::chrono::steady_clock::time_point{} || t0 - clock.cycle + 20ms >= period;
+        if (timing.ran) {
+            clock = {t0, std::chrono::steady_clock::now(), std::chrono::system_clock::now()};
+            snapshot.monotonic_ts = clock.mono;
+            snapshot.wall_ts = clock.wall;
+            timing.read_failures = read();
+            timing.duration_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - clock.mono).count();
         }
-        const auto start = std::chrono::steady_clock::now();
-        fn();
-        timing.duration_ms =
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-        timing.read_failures = failures;
-        snapshot.stats.collectors.push_back(timing);
+        timing.monotonic_ts = clock.mono;
+        timing.wall_ts = clock.wall;
+        return timing.ran;
     };
 
-    const bool cpu_due = !graphic_ || due(last_cpu_ts_, std::chrono::milliseconds{250}, t0);
-    const bool gpu_due = !graphic_ || due(last_gpu_ts_, std::chrono::milliseconds{250}, t0);
-    const bool storage_due = !graphic_ || due(last_storage_ts_, std::chrono::milliseconds{250}, t0);
-    const bool memory_due = !graphic_ || due(last_memory_ts_, std::chrono::milliseconds{500}, t0);
-    const bool vram_due = !graphic_ || due(last_vram_ts_, std::chrono::milliseconds{500}, t0);
-    const bool thermal_due = !graphic_ || due(last_thermal_ts_, std::chrono::milliseconds{1000}, t0);
-    const bool network_due = !graphic_ || due(last_network_ts_, std::chrono::milliseconds{1000}, t0);
-    const bool sensors_due =
-        graphic_ ? due(last_sensors_ts_, std::chrono::milliseconds{1000}, t0) : (tick_ == 1 || tick_ % 2 == 0);
-    const bool processes_due =
-        graphic_ ? due(last_processes_ts_, std::chrono::milliseconds{2000}, t0) : (tick_ == 1 || tick_ % 2 == 0);
-    const bool policy_due =
-        graphic_ ? due(last_policy_ts_, std::chrono::milliseconds{5000}, t0) : (tick_ == 1 || tick_ % 5 == 0);
-    const bool link_due =
-        graphic_ ? due(last_link_ts_, std::chrono::milliseconds{10000}, t0) : (tick_ == 1 || tick_ % 10 == 0);
-
-    timed("cpu", cpu_due, [&] {
-        cpu_.collect(snapshot);
-        cpu_.collect_energy(snapshot);
-        if (policy_due) {
-            cpu_.collect_policy(snapshot);
-            last_policy_ts_ = t0;
-        } else {
-            cpu_.emit_cached_policy(snapshot);
-        }
-        stash_source(snapshot, last_cpu_, "collector.cpu");
-        last_cpu_ts_ = t0;
-    }, cpu_.last_read_failures());
-    if (!cpu_due) {
+    const auto fast = graphic_ && !changed ? 250ms : 0ms;
+    const auto memory_period = graphic_ && !changed ? 500ms : 0ms;
+    const auto thermal = changed ? 0ms : (graphic_ ? 1000ms : 2000ms);
+    if (!timed("cpu", fast, [&] {
+            cpu_.collect(snapshot);
+            cpu_.collect_energy(snapshot);
+            if (graphic_) {
+                stash_source(snapshot, last_cpu_, "collector.cpu");
+            }
+            return cpu_.last_read_failures();
+        })) {
         replay_samples(snapshot, last_cpu_);
+        cpu_.emit_inventory(snapshot);
     }
+    auto group = [&](std::string_view id, std::chrono::milliseconds period, auto& collector,
+                     auto acquire, auto replay) {
+        if (!timed(id, period, [&] {
+                (collector.*acquire)(snapshot);
+                return collector.last_read_failures();
+            })) {
+            (collector.*replay)(snapshot);
+        }
+    };
+    group("cpu.policy", 5s, cpu_, &CpuCollector::collect_policy, &CpuCollector::emit_cached_policy);
+    group("gpu", fast, gpu_, &GpuCollector::collect, &GpuCollector::replay_util);
+    group("vram", memory_period, gpu_, &GpuCollector::collect_memory, &GpuCollector::replay_memory);
+    group("gpu.thermal", thermal, gpu_, &GpuCollector::collect_thermal, &GpuCollector::replay_thermal);
+    group("gpu.link", 10s, gpu_, &GpuCollector::collect_link, &GpuCollector::replay_link);
+    group("memory", memory_period, memory_, &MemoryCollector::collect, &MemoryCollector::emit_cached);
 
-    timed("gpu", gpu_due, [&] {
-        gpu_.collect(snapshot);
-        last_gpu_ts_ = t0;
-    }, gpu_.last_read_failures());
-    if (!gpu_due) {
-        gpu_.replay_util(snapshot);
-    }
-
-    timed("vram", vram_due, [&] {
-        gpu_.collect_memory(snapshot);
-        last_vram_ts_ = t0;
-    }, gpu_.last_read_failures());
-    if (!vram_due) {
-        gpu_.replay_memory(snapshot);
-    }
-
-    timed("gpu.thermal", thermal_due, [&] {
-        gpu_.collect_thermal(snapshot);
-        last_thermal_ts_ = t0;
-    }, gpu_.last_read_failures());
-    if (!thermal_due) {
-        gpu_.replay_thermal(snapshot);
-    }
-
-    timed("gpu.link", link_due, [&] {
-        gpu_.collect_link(snapshot);
-        last_link_ts_ = t0;
-    }, gpu_.last_read_failures());
-    if (!link_due) {
-        gpu_.replay_link(snapshot);
-    }
-
-    timed("memory", memory_due, [&] {
-        memory_.collect(snapshot);
-        last_memory_ts_ = t0;
-    }, memory_.last_read_failures());
-    if (!memory_due) {
-        memory_.emit_cached(snapshot);
-    }
-
-    timed("storage", storage_due, [&] {
-        storage_.collect(snapshot);
-        stash_source(snapshot, last_storage_, "collector.storage");
-        last_storage_ts_ = t0;
-    }, storage_.last_read_failures());
-    if (!storage_due) {
-        replay_samples(snapshot, last_storage_);
-    }
-
-    timed("network", network_due, [&] {
-        network_.collect(snapshot);
-        stash_source(snapshot, last_network_, "collector.network");
-        last_network_ts_ = t0;
-    }, network_.last_read_failures());
-    if (!network_due) {
-        replay_samples(snapshot, last_network_);
-    }
-
-    if (sensors_due) {
-        timed("sensors", true, [&] {
-            sensors_.collect(snapshot);
-            last_sensors_ = snapshot.sensors;
-            last_sensors_ts_ = t0;
+    auto views = [&](std::string_view id, std::chrono::milliseconds period, auto& collector, auto& rows,
+                     auto& cached, std::vector<core::MetricSample>* samples = nullptr) {
+        const bool ran = timed(id, period, [&] {
+            collector.collect(snapshot);
+            return collector.last_read_failures();
         });
-    } else {
-        timed("sensors", false, [&] {});
-        snapshot.sensors = last_sensors_;
-    }
+        if (!ran) {
+            rows = cached;
+            if (samples) {
+                replay_samples(snapshot, *samples);
+            }
+        } else if (!samples || graphic_) {
+            cached = rows;
+            if (samples) {
+                stash_source(snapshot, *samples, "collector." + std::string(id));
+            }
+        }
+        return ran;
+    };
+    views("storage", fast, storage_, snapshot.storage, last_disks_, &last_storage_);
+    views("network", graphic_ && !changed ? 1000ms : 0ms, network_, snapshot.network, last_interfaces_, &last_network_);
+    views("sensors", thermal, sensors_, snapshot.sensors, last_sensors_);
 
-    if (processes_due) {
-        timed("processes", true, [&] {
-            processes_.collect(snapshot);
-            last_processes_ = snapshot.processes;
-            last_processes_ts_ = t0;
-        }, processes_.last_read_failures());
-    } else {
-        timed("processes", false, [&] {});
-        snapshot.processes = last_processes_;
-    }
-
-    const auto identity = platform::linuxos::read_system_identity();
-    snapshot.topology.root.label = identity.hostname.empty() ? "Máquina" : identity.hostname;
-
-    if (const auto uptime = platform::linuxos::read_file("/proc/uptime", 64)) {
-        if (const auto seconds = platform::linuxos::parse_f64(*uptime)) {
-            snapshot.samples.insert_or_assign(
-                "system.uptime_seconds",
-                make_sample("system.uptime_seconds", *seconds, "s", "collector.system", snapshot.monotonic_ts,
-                            snapshot.wall_ts));
+    timed("inventory", 30s, [&] {
+        char host[256]{};
+        if (::gethostname(host, sizeof(host) - 1) != 0) {
+            return 1;
+        }
+        hostname_ = host;
+        return 0;
+    });
+    snapshot.topology.root.label = hostname_.empty() ? "Máquina" : hostname_;
+    timed("system", 0ms, [&] {
+        const auto text = linuxos::read_file("/proc/uptime", 64);
+        const auto seconds = text ? linuxos::parse_f64(*text) : std::nullopt;
+        if (!seconds) {
+            snapshot.samples.insert_or_assign("system.uptime_seconds",
+                make_unavailable("system.uptime_seconds", "s", "collector.system", "Tempo de atividade indisponível",
+                                 text ? core::MetricStatus::Error : linuxos::to_status(text.error()),
+                                 snapshot.monotonic_ts, snapshot.wall_ts));
+            return 1;
+        }
+        snapshot.samples.insert_or_assign("system.uptime_seconds",
+            make_sample("system.uptime_seconds", *seconds, "s", "collector.system",
+                        snapshot.monotonic_ts, snapshot.wall_ts));
+        return 0;
+    });
+    if (!views("processes", 2s, processes_, snapshot.processes, last_processes_)) {
+        for (auto& process : snapshot.processes) {
+            process.reused = true;
+            process.metadata_reused = true;
         }
     }
 
-    if (clk_tck_ <= 0) {
-        clk_tck_ = ::sysconf(_SC_CLK_TCK);
-        if (clk_tck_ <= 0) {
-            clk_tck_ = 100;
-        }
-    }
-    const auto prev_self_ts = self_ts_;
-    const bool had_self = self_ticks_valid_;
-    if (const auto self = linuxos::read_file("/proc/self/stat", 4096)) {
-        const auto close = self->rfind(')');
-        if (close != std::string::npos) {
-            const auto rest = std::string_view(*self).substr(close + 1);
-            const auto utime = linuxos::parse_u64_token(rest, 12).value_or(0);
-            const auto stime = linuxos::parse_u64_token(rest, 13).value_or(0);
-            const auto ticks = utime + stime;
-            if (self_ticks_valid_) {
-                const auto dt = std::chrono::duration<double>(t0 - self_ts_).count();
-                if (dt > 0.0 && ticks >= self_ticks_) {
-                    snapshot.stats.self_cpu_percent =
-                        100.0 * static_cast<double>(ticks - self_ticks_) / (static_cast<double>(clk_tck_) * dt);
-                    snapshot.stats.self_cpu_available = true;
-                }
-            }
-            self_ticks_ = ticks;
-            self_ts_ = t0;
-            self_ticks_valid_ = true;
-        }
-    }
-    const auto self_dt = had_self ? std::chrono::duration<double>(t0 - prev_self_ts).count() : 0.0;
-
-    if (DIR* dir = ::opendir("/proc/self/task")) {
-        std::unordered_map<std::uint32_t, std::uint64_t> next;
-        const auto dt = self_dt;
-        while (const auto* ent = ::readdir(dir)) {
-            if (ent->d_name[0] == '.') {
-                continue;
-            }
-            const auto tid = static_cast<std::uint32_t>(std::strtoul(ent->d_name, nullptr, 10));
-            if (tid == 0) {
-                continue;
-            }
-            const auto path = std::string("/proc/self/task/") + ent->d_name + "/stat";
-            const auto text = linuxos::read_file(path, 4096);
-            if (!text) {
-                continue;
-            }
-            const auto close = text->rfind(')');
-            if (close == std::string::npos) {
-                continue;
-            }
-            const auto comm_open = text->find('(');
-            std::string name;
-            if (comm_open != std::string::npos && close > comm_open + 1) {
-                name = text->substr(comm_open + 1, close - comm_open - 1);
-            }
-            const auto rest = std::string_view(*text).substr(close + 1);
-            const auto ticks = linuxos::parse_u64_token(rest, 12).value_or(0) + linuxos::parse_u64_token(rest, 13).value_or(0);
-            next[tid] = ticks;
-            const auto prev = thread_ticks_.find(tid);
-            if (prev != thread_ticks_.end() && dt > 0.0 && ticks >= prev->second) {
-                core::ThreadCpu row;
-                row.name = name.empty() ? ent->d_name : name;
-                row.tid = tid;
-                row.percent = 100.0 * static_cast<double>(ticks - prev->second) / (static_cast<double>(clk_tck_) * dt);
-                snapshot.stats.threads.push_back(std::move(row));
-            }
-        }
-        ::closedir(dir);
-        thread_ticks_ = std::move(next);
+    timed("self", 0ms, [&] { return collect_self(snapshot); });
+    timed("self.threads", 2s, [&] { return collect_threads(snapshot.monotonic_ts); });
+    snapshot.stats.threads = last_threads_;
+    timed("self.pss", 5s, [&] {
+        pss_kb_ = self_counter("/proc/self/smaps_rollup", "Pss:");
+        return pss_kb_ ? 0 : 1;
+    });
+    if (pss_kb_) {
+        snapshot.stats.self_pss_bytes = static_cast<double>(*pss_kb_) * 1024.0;
+        snapshot.stats.self_pss_available = true;
     }
 
-    if (const auto status = linuxos::read_file("/proc/self/status", 8192)) {
-        const auto pos = status->find("VmRSS:");
-        if (pos != std::string::npos) {
-            if (const auto kb = linuxos::parse_u64(status->substr(pos + 6))) {
-                snapshot.stats.self_rss_bytes = static_cast<double>(*kb) * 1024.0;
-                snapshot.stats.self_rss_available = true;
-            }
-        }
-    }
-    if (std::ifstream smaps("/proc/self/smaps_rollup"); smaps) {
-        std::string line;
-        while (std::getline(smaps, line)) {
-            if (line.rfind("Pss:", 0) == 0) {
-                if (const auto kb = linuxos::parse_u64(line.substr(4))) {
-                    snapshot.stats.self_pss_bytes = static_cast<double>(*kb) * 1024.0;
-                    snapshot.stats.self_pss_available = true;
-                }
-                break;
-            }
-        }
-    }
-    if (const auto io = linuxos::read_file("/proc/self/io", 1024)) {
-        const auto pos = io->find("write_bytes:");
-        if (pos != std::string::npos) {
-            if (const auto bytes = linuxos::parse_u64(io->substr(pos + 12))) {
-                snapshot.stats.self_write_bytes = static_cast<double>(*bytes);
-                snapshot.stats.self_write_available = true;
-                if (io_write_valid_ && *bytes >= io_write_) {
-                    const auto dt = self_dt;
-                    if (dt > 0.0) {
-                        snapshot.stats.self_write_bytes_per_s =
-                            static_cast<double>(*bytes - io_write_) / dt;
-                    }
-                }
-                io_write_ = *bytes;
-                io_write_valid_ = true;
-            }
-        }
-    }
-
-    snapshot.stats.total_duration_ms =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    snapshot.monotonic_ts = std::chrono::steady_clock::now();
+    snapshot.wall_ts = std::chrono::system_clock::now();
+    snapshot.stats.total_duration_ms = std::chrono::duration<double, std::milli>(snapshot.monotonic_ts - t0).count();
     return snapshot;
+}
+
+int LinuxTelemetryProvider::collect_self(core::TelemetrySnapshot& snapshot) {
+    int failures = 0;
+    auto& stats = snapshot.stats;
+    const auto text = linuxos::read_file("/proc/self/stat", 4096);
+    const auto stat = text ? proc::parse_stat(*text) : std::nullopt;
+    if (stat && stat->ticks) {
+        const linuxos::CounterSample current{*stat->ticks, snapshot.monotonic_ts, true};
+        if (const auto percent = proc::cpu_percent(self_ticks_, current)) {
+            stats.self_cpu_percent = *percent;
+            stats.self_cpu_available = true;
+        }
+        self_ticks_ = current;
+    } else {
+        ++failures;
+    }
+    if (const auto kb = self_counter("/proc/self/status", "VmRSS:")) {
+        stats.self_rss_bytes = static_cast<double>(*kb) * 1024.0;
+        stats.self_rss_available = true;
+    } else {
+        ++failures;
+    }
+    if (const auto bytes = self_counter("/proc/self/io", "write_bytes:")) {
+        const linuxos::CounterSample current{*bytes, snapshot.monotonic_ts, true};
+        stats.self_write_bytes = static_cast<double>(*bytes);
+        stats.self_write_available = true;
+        stats.self_write_bytes_per_s = linuxos::rate_per_second(io_write_, current).value_or(-1.0);
+        io_write_ = current;
+    } else {
+        ++failures;
+    }
+    return failures;
+}
+
+int LinuxTelemetryProvider::collect_threads(std::chrono::steady_clock::time_point now) {
+    last_threads_.clear();
+    decltype(thread_ticks_) next;
+    const auto tasks = linuxos::list_directory("/proc/self/task");
+    int failures = tasks.empty() ? 1 : 0;
+    for (const auto& name : tasks) {
+        const auto tid = proc::integer<std::uint32_t>(name);
+        if (!tid || *tid == 0) {
+            continue;
+        }
+        const auto text = linuxos::read_file("/proc/self/task/" + name + "/stat", 4096);
+        const auto stat = text ? proc::parse_stat(*text) : std::nullopt;
+        if (!stat || !stat->ticks || static_cast<std::uint32_t>(stat->pid) != *tid) {
+            ++failures;
+            continue;
+        }
+        const linuxos::CounterSample current{*stat->ticks, now, true};
+        const auto prev = thread_ticks_.find(*tid);
+        if (prev != thread_ticks_.end() && prev->second.starttime == stat->starttime) {
+            if (const auto percent = proc::cpu_percent(prev->second.cpu, current)) {
+                last_threads_.push_back({stat->name.empty() ? name : std::string(stat->name), *tid, *percent});
+            }
+        }
+        next.emplace(*tid, TaskSample{stat->starttime, current});
+    }
+    thread_ticks_ = std::move(next);
+    return failures;
 }
 
 } // namespace perflens::collectors

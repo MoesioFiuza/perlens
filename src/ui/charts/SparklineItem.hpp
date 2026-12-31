@@ -12,6 +12,7 @@ class SparklineItem : public QQuickItem {
     Q_PROPERTY(QVariantList values READ values WRITE setValues NOTIFY valuesChanged)
     Q_PROPERTY(QVariantList valuesBelow READ valuesBelow WRITE setValuesBelow NOTIFY valuesBelowChanged)
     Q_PROPERTY(QVariantList timestamps READ timestamps WRITE setTimestamps NOTIFY timestampsChanged)
+    Q_PROPERTY(QVariantList timestampsBelow READ timestampsBelow WRITE setTimestampsBelow NOTIFY timestampsBelowChanged)
     Q_PROPERTY(QVariantList markers READ markers WRITE setMarkers NOTIFY appearanceChanged)
     Q_PROPERTY(qreal cursorTime READ cursorTime WRITE setCursorTime NOTIFY appearanceChanged)
     Q_PROPERTY(qreal domainStart READ domainStart WRITE setDomainStart NOTIFY appearanceChanged)
@@ -39,6 +40,8 @@ public:
 
     [[nodiscard]] QVariantList timestamps() const;
     void setTimestamps(const QVariantList& values);
+    [[nodiscard]] QVariantList timestampsBelow() const;
+    void setTimestampsBelow(const QVariantList& values);
 
     [[nodiscard]] QVariantList markers() const;
     void setMarkers(const QVariantList& values);
@@ -87,6 +90,7 @@ signals:
     void valuesChanged();
     void valuesBelowChanged();
     void timestampsChanged();
+    void timestampsBelowChanged();
     void appearanceChanged();
 
 protected:
@@ -97,6 +101,7 @@ private:
     QVector<qreal> values_;
     QVector<qreal> values_below_;
     QVector<qreal> timestamps_;
+    QVector<qreal> timestamps_below_;
     QVector<qreal> markers_;
     qreal cursor_time_{-1.0};
     qreal domain_start_{0};

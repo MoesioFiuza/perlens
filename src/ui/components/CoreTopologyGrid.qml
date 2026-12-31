@@ -1,169 +1,165 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import QtQuick.Controls
 import QtQuick.Layouts
 import PerfLens
+import "../Format.js" as Format
 
-Item {
+ColumnLayout {
     id: root
-    property var topology: []
-    property var logicalCpus: []
-    implicitHeight: Math.max(72, col.implicitHeight)
+    required property var topology
+    required property var metrics
+    required property bool demonstration
+    property bool waiting: false
+    spacing: Theme.space8
 
-    function sampleUtil(prefix, index) {
-        const key = prefix + index + ".utilization"
-        const m = telemetry.metrics[key]
-        if (m && m.available)
-            return m.value
-        return -1
-    }
-
-    function utilFor(index) {
-        const list = root.logicalCpus || []
-        for (let i = 0; i < list.length; ++i) {
-            if (list[i].index === index) {
-                const u = list[i].utilization
-                if (u && u.available)
-                    return u.value
-            }
+    // logicalCpus também contém o fallback cpu.core.*. No Live, essas chaves
+    // duplicam CPUs lógicas; na Demo, medem núcleos, não suas threads.
+    readonly property var inventory: {
+        const groups = []
+        const mapped = {}
+        const logical = {}
+        const cores = {}
+        let coreCount = 0
+        for (const key of Object.keys(root.metrics)) {
+            const match = /^cpu\.(logical|core)\.(\d+)\.(utilization|frequency)$/.exec(key)
+            if (match)
+                (match[1] === "logical" ? logical : cores)[match[2]] = true
         }
-        const logical = sampleUtil("cpu.logical.", index)
-        if (logical >= 0)
-            return logical
-        return sampleUtil("cpu.core.", index)
-    }
+        const byCore = root.demonstration && !Object.keys(logical).length && Object.keys(cores).length > 0
 
-    function freqFor(index) {
-        const list = root.logicalCpus || []
-        for (let i = 0; i < list.length; ++i) {
-            if (list[i].index === index) {
-                const f = list[i].frequency
-                if (f && f.available)
-                    return f.display
-                return ""
-            }
-        }
-        return ""
-    }
-
-    function fillFor(value) {
-        if (!(value >= 0))
-            return Theme.structure
-        if (value > 75)
-            return Theme.accent
-        if (value > 35)
-            return Theme.contrast
-        return Theme.grid
-    }
-
-    ColumnLayout {
-        id: col
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.top: parent.top
-        spacing: Theme.space8
-
-        GeometricEmptyState {
-            visible: !root.hasCores
-            Layout.fillWidth: true
-            Layout.preferredHeight: 72
-            title: I18n.topologyMissing
-        }
-
-        Repeater {
-            model: root.packages
-            ColumnLayout {
-                spacing: Theme.space8
-                Layout.fillWidth: true
-                Text {
-                    text: modelData.label
-                    color: Theme.text
-                    font.family: Theme.fontUi
-                    font.pixelSize: Theme.body
+        function visit(nodes, path) {
+            const cells = []
+            for (const node of nodes) {
+                if (node.kind === "core") {
+                    const ids = (node.children || []).filter(t => t.kind === "thread" && t.index >= 0)
+                                                     .map(t => t.index)
+                    ids.forEach(id => { mapped[id] = true })
+                    cells.push({ label: node.label, index: node.index, threads: ids })
+                    ++coreCount
+                } else {
+                    const group = ["package", "die", "ccd"].includes(node.kind)
+                    visit(node.children || [], group ? path.concat(node.label) : path)
                 }
-                Flow {
-                    Layout.fillWidth: true
+            }
+            if (cells.length)
+                groups.push({ label: path.join(" · "), cells: cells, physical: true })
+        }
+        visit(root.topology || [], [])
+
+        // Inclui CPUs com apenas frequência e leituras sem associação física.
+        const orphanIds = Object.keys(logical).map(Number).filter(id => !mapped[id])
+        const fallback = byCore && !coreCount ? Object.keys(cores).map(Number) : orphanIds
+        if (fallback.length) {
+            const cells = fallback.sort((a, b) => a - b).map(id => ({
+                label: byCore ? qsTr("Núcleo %1").arg(id) : qsTr("CPU %1").arg(id),
+                index: id, threads: byCore ? [] : [id]
+            }))
+            groups.push({ label: coreCount ? qsTr("CPUs sem núcleo identificado") : I18n.topologyMissing,
+                          cells: cells, physical: false })
+        }
+        return { groups: groups, byCore: byCore, cores: coreCount,
+                 threads: Object.keys(mapped).length + orphanIds.length }
+    }
+
+    function countOf(key, detected) {
+        const metric = root.metrics[key]
+        if (metric)
+            return Format.metricAvailable(metric) ? Format.number(metric.value, 0) : "—"
+        return detected ? Format.number(detected, 0) : "—"
+    }
+
+    function columnCount(count) {
+        const fit = Math.floor((root.width + Theme.space8) / (248 + Theme.space8))
+        const limit = Math.max(1, Math.min(count, fit))
+        // Prefira linhas completas; uma última linha parcial fica centralizada.
+        for (let n = limit; n >= Math.max(2, Math.ceil(limit / 2)); --n) {
+            if (count % n === 0)
+                return n
+        }
+        return limit
+    }
+
+    RowLayout {
+        Layout.fillWidth: true
+        spacing: Theme.space12
+        Text {
+            text: qsTr("Núcleos: %1  ·  CPUs lógicas: %2")
+                  .arg(root.countOf("cpu.core.count", root.inventory.cores))
+                  .arg(root.countOf("cpu.logical.count", root.inventory.threads))
+            color: Theme.text
+            font.family: Theme.fontMono
+            font.pixelSize: Theme.meta
+        }
+        AxialDivider { Layout.fillWidth: true; diamond: false }
+        Text {
+            visible: root.inventory.groups.length > 0
+            Layout.maximumWidth: root.width * 0.5
+            horizontalAlignment: Text.AlignRight
+            wrapMode: Text.WordWrap
+            text: root.inventory.byCore ? qsTr("Demo · Utilização e frequência por núcleo")
+                                        : qsTr("Utilização e frequência por CPU lógica")
+            color: Theme.textSecondary
+            font.family: Theme.fontUi
+            font.pixelSize: Theme.meta
+        }
+    }
+
+    GeometricEmptyState {
+        visible: !root.inventory.groups.length
+        Layout.fillWidth: true
+        title: root.waiting ? I18n.waitingSample : I18n.topologyMissing
+    }
+
+    // Modelos numéricos mantêm os módulos vivos entre amostras.
+    Repeater {
+        model: root.inventory.groups.length
+        Column {
+            id: group
+            required property int index
+            readonly property var dataGroup: root.inventory.groups[index]
+            readonly property var cells: dataGroup ? dataGroup.cells : []
+            readonly property int columns: root.columnCount(cells.length)
+            Layout.fillWidth: true
+            Layout.preferredWidth: 1
+            spacing: Theme.space8
+
+            RowLayout {
+                width: group.width
+                visible: groupTitle.text.length > 0
+                spacing: Theme.space12
+                AxialDivider { Layout.fillWidth: true }
+                Text {
+                    id: groupTitle
+                    text: group.dataGroup ? group.dataGroup.label : ""
+                    color: Theme.text
+                    font.family: Theme.fontDisplay
+                    font.pixelSize: Theme.subtitle
+                    font.weight: Font.DemiBold
+                    font.capitalization: Font.AllUppercase
+                }
+                AxialDivider { Layout.fillWidth: true }
+            }
+
+            Repeater {
+                model: Math.ceil(group.cells.length / group.columns)
+                RowLayout {
+                    id: line
+                    required property int index
+                    readonly property int first: index * group.columns
+                    readonly property int size: Math.max(0, Math.min(group.columns, group.cells.length - first))
+                    anchors.horizontalCenter: parent.horizontalCenter
                     spacing: Theme.space8
+                    width: Math.max(0, (group.width + spacing) * size / group.columns - spacing)
+
                     Repeater {
-                        model: modelData.groups
-                        Column {
-                            spacing: 4
-                            Text {
-                                text: modelData.label
-                                color: Theme.textSecondary
-                                font.family: Theme.fontMono
-                                font.pixelSize: 11
-                            }
-                            Flow {
-                                width: Math.min(root.width, 920)
-                                spacing: 6
-                                Repeater {
-                                    model: modelData.cores
-                                    Rectangle {
-                                        id: coreCell
-                                        width: 92
-                                        height: 44
-                                        color: Theme.surface
-                                        border.color: Theme.structure
-                                        border.width: 1
-
-                                        property real coreUtil: {
-                                            let peak = -1
-                                            const logicals = modelData.logicals || []
-                                            for (let i = 0; i < logicals.length; ++i) {
-                                                const v = root.utilFor(logicals[i])
-                                                if (v > peak)
-                                                    peak = v
-                                            }
-                                            if (peak < 0)
-                                                peak = root.utilFor(modelData.index)
-                                            return peak
-                                        }
-
-                                        Rectangle {
-                                            width: 4
-                                            height: parent.height
-                                            color: root.fillFor(coreCell.coreUtil)
-                                        }
-
-                                        Column {
-                                            anchors.left: parent.left
-                                            anchors.right: parent.right
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            anchors.leftMargin: 10
-                                            anchors.rightMargin: 6
-                                            spacing: 2
-                                            Text {
-                                                text: modelData.display
-                                                color: Theme.text
-                                                font.family: Theme.fontMono
-                                                font.pixelSize: 11
-                                                elide: Text.ElideRight
-                                                width: parent.width
-                                            }
-                                            Row {
-                                                spacing: 4
-                                                Repeater {
-                                                    model: modelData.threads
-                                                    Rectangle {
-                                                        width: 7
-                                                        height: 7
-                                                        rotation: 45
-                                                        color: {
-                                                            const v = root.utilFor(modelData.index)
-                                                            return v >= 0 ? root.fillFor(v) : Theme.structure
-                                                        }
-                                                    }
-                                                }
-                                                Text {
-                                                    text: coreCell.coreUtil >= 0 ? Math.round(coreCell.coreUtil) + "%" : "—"
-                                                    color: Theme.textSecondary
-                                                    font.family: Theme.fontMono
-                                                    font.pixelSize: 10
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                        model: line.size
+                        CoreModule {
+                            required property int index
+                            core: group.cells[line.first + index]
+                            physical: !!group.dataGroup && group.dataGroup.physical
+                            metrics: root.metrics
+                            byCore: root.inventory.byCore
                         }
                     }
                 }
@@ -171,44 +167,128 @@ Item {
         }
     }
 
-    readonly property bool hasCores: packages.length > 0
-    readonly property var packages: {
-        const out = []
-        function walk(node, acc) {
-            if (!node)
-                return
-            if (node.kind === "package") {
-                const groups = []
-                const kids = node.children || []
-                kids.forEach(child => {
-                    if (child.kind === "ccd" || child.kind === "die") {
-                        groups.push({
-                            label: child.label,
-                            cores: (child.children || []).filter(c => c.kind === "core").map(coreOf)
-                        })
-                    } else if (child.kind === "core") {
-                        if (groups.length === 0)
-                            groups.push({ label: I18n.cores, cores: [] })
-                        groups[0].cores.push(coreOf(child))
+    component CoreModule: GeometricPanel {
+        id: cell
+        required property var core
+        required property bool physical
+        required property var metrics
+        required property bool byCore
+        readonly property var threads: core ? core.threads : []
+        readonly property var peak: {
+            if (threads.length < 2 || byCore)
+                return null
+            let highest = null
+            for (const id of threads) {
+                const u = metrics["cpu.logical." + id + ".utilization"]
+                if (!Format.metricAvailable(u))
+                    return null
+                if (!highest || u.value > highest.value)
+                    highest = u
+            }
+            return highest
+        }
+        Layout.fillWidth: true
+        Layout.fillHeight: true
+        Layout.preferredWidth: 1
+        implicitHeight: contents.implicitHeight + 2 * padding
+        padding: Theme.space8
+
+        ColumnLayout {
+            id: contents
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            spacing: Theme.space4
+            RowLayout {
+                Layout.fillWidth: true
+                visible: cell.physical
+                Text {
+                    Layout.fillWidth: true
+                    text: cell.core ? cell.core.label : ""
+                    color: Theme.text
+                    font.family: Theme.fontDisplay
+                    font.pixelSize: Theme.subtitle
+                    font.weight: Font.DemiBold
+                    font.capitalization: Font.AllUppercase
+                }
+                Text {
+                    visible: cell.threads.length > 1
+                    text: cell.byCore ? "SMT" : qsTr("SMT · Máx. %1").arg(cell.peak
+                          ? cell.peak.display + " " + cell.peak.unit : "—")
+                    color: Theme.textSecondary
+                    font.family: Theme.fontMono
+                    font.pixelSize: Theme.meta
+                    HoverHandler { id: peakHover }
+                    ToolTip.visible: peakHover.hovered && !cell.byCore
+                    ToolTip.text: qsTr("Maior utilização entre as threads deste núcleo.")
+                }
+            }
+            Text {
+                Layout.fillWidth: true
+                visible: cell.physical && (cell.byCore || !cell.threads.length)
+                text: cell.threads.length ? cell.threads.map(id => "CPU " + id).join("  /  ")
+                                          : qsTr("CPUs lógicas: —")
+                color: Theme.textSecondary
+                font.family: Theme.fontMono
+                font.pixelSize: Theme.meta
+                wrapMode: Text.WordWrap
+            }
+            Repeater {
+                model: cell.byCore ? 1 : cell.threads.length
+                ColumnLayout {
+                    id: sample
+                    required property int index
+                    readonly property string prefix: cell.byCore && cell.core
+                        ? "cpu.core." + cell.core.index + "."
+                        : "cpu.logical." + cell.threads[index] + "."
+                    readonly property var usage: cell.metrics[prefix + "utilization"]
+                    readonly property var frequency: cell.metrics[prefix + "frequency"]
+                    Layout.fillWidth: true
+                    spacing: Theme.space4
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: Theme.space8
+                        Text {
+                            text: !cell.physical && cell.core ? cell.core.label
+                                  : cell.byCore ? I18n.utilization : "CPU " + cell.threads[sample.index]
+                            font.family: Theme.fontMono
+                            font.pixelSize: Theme.meta
+                            color: Theme.textSecondary
+                        }
+                        SampleValue { metric: sample.usage; label: I18n.utilization; Layout.preferredWidth: 64 }
+                        SampleValue { metric: sample.frequency; label: I18n.frequency; Layout.preferredWidth: 74 }
                     }
-                })
-                acc.push({ label: node.label, groups })
-            }
-            (node.children || []).forEach(child => walk(child, acc))
-        }
-        function coreOf(core) {
-            const threads = (core.children || []).filter(c => c.kind === "thread")
-            const logicals = threads.map(t => t.index).filter(i => i >= 0)
-            return {
-                index: core.index,
-                label: core.label,
-                threads: threads,
-                logicals: logicals,
-                display: logicals.length ? logicals.join(" / ") : (core.label || "núcleo")
+                    Rectangle {
+                        Layout.fillWidth: true
+                        implicitHeight: 3
+                        color: Format.metricAvailable(sample.usage) ? Theme.grid : "transparent"
+                        Rectangle {
+                            height: parent.height
+                            width: Format.metricAvailable(sample.usage)
+                                   ? parent.width * Math.min(1, Math.max(0, sample.usage.value / 100)) : 0
+                            color: Theme.accent
+                        }
+                    }
+                }
             }
         }
-        const roots = root.topology || []
-        roots.forEach(r => walk(r, out))
-        return out
+    }
+
+    component SampleValue: Text {
+        required property var metric
+        required property string label
+        Layout.fillWidth: true
+        horizontalAlignment: Text.AlignRight
+        // display e unit já formam o par localizado; value conserva a escala bruta.
+        text: Format.metricAvailable(metric) ? metric.display + (metric.unit ? " " + metric.unit : "") : "—"
+        color: metric && metric.status === "permission-denied" ? Theme.warning
+               : metric && metric.status === "error" ? Theme.error
+               : Format.metricAvailable(metric) ? Theme.text : Theme.unavailable
+        font.family: Theme.fontMono
+        font.pixelSize: Theme.body
+        Accessible.name: label + ": " + text
+        HoverHandler { id: valueHover }
+        ToolTip.visible: valueHover.hovered
+        ToolTip.text: label + " · " + (Format.metricAvailable(metric) ? metric.source : (metric && metric.reason) || I18n.unavailable)
     }
 }

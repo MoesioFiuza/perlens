@@ -2,7 +2,9 @@
 
 #include "core/telemetry/TelemetrySnapshot.hpp"
 
+#include <chrono>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace perflens::collectors {
@@ -27,12 +29,14 @@ private:
         std::string device_id;
         std::string driver;
         std::string hwmon;
+        std::vector<std::pair<std::string, std::string>> temperatures;
     };
 
     void discover();
     void emit_link(core::TelemetrySnapshot& snapshot, const Device& gpu);
 
-    bool discovered_{false};
+    std::chrono::steady_clock::time_point inventory_ts_{};
+    std::vector<core::HardwareDevice> hardware_;
     std::vector<Device> devices_;
     int read_failures_{0};
     std::vector<core::MetricSample> last_link_;

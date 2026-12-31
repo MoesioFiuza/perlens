@@ -1,10 +1,12 @@
 #include "Database.hpp"
 
 #include "core/Version.hpp"
+#include "VisualBucket.hpp"
 
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
@@ -641,7 +643,7 @@ bool SessionStore::prepare_writers(std::string& error) {
                                  "INSERT INTO session_events(session_id,event_id,type,metric,entity,start_ns,"
                                  "end_ns,active,observed,evidence) VALUES(?,?,?,?,?,?,?,?,?,?) "
                                  "ON CONFLICT(session_id,event_id) DO UPDATE SET end_ns=excluded.end_ns, "
-                                 "active=excluded.active, observed=excluded.observed",
+                                 "active=excluded.active, observed=excluded.observed, evidence=excluded.evidence",
                                  error)
         && wr_.ins_diag.prepare(db,
                                 "INSERT INTO session_diagnostics(session_id,rule_id,rule_version,entity,title,"
@@ -911,7 +913,10 @@ bool SessionStore::write_snapshot_body(const std::string& session_id, const Pers
     };
     std::vector<OrderedSample> ordered;
     ordered.reserve(snap.samples.size());
+    bool derived_only = !snap.samples.empty() && snap.events.empty() && snap.diagnostics.empty();
     for (const auto& s : snap.samples) {
+        if (s.rel_ns < 0 || (s.value && !std::isfinite(*s.value))) continue;
+        derived_only = derived_only && s.metric_id.starts_with("custom.");
         const int row = metric_row(session_id, s.metric_id, s.unit, error);
         if (row < 0) {
             return false;
@@ -944,6 +949,8 @@ bool SessionStore::write_snapshot_body(const std::string& session_id, const Pers
             return false;
         }
         wr_.ins_sample.reset();
+        // Uma nova execução do script no mesmo instante não cria outra observação.
+        if (sqlite3_changes(write_.get()) == 0) continue;
         ++n;
         useful += 24 + s.metric_id.size() + s.reason.size();
     }
@@ -1012,6 +1019,10 @@ bool SessionStore::write_snapshot_body(const std::string& session_id, const Pers
         }
         useful += 48 + d.title.size() + d.observation.size();
     }
+    stats.persisted += static_cast<std::uint64_t>(n);
+    stats.useful_bytes += useful;
+    // Derivadas chegam depois da coleta; não substituir seus custos por zeros.
+    if (derived_only) return true;
     wr_.ins_stats.reset();
     wr_.ins_stats.bind_text_static(1, session_id);
     wr_.ins_stats.bind_int64(2, snap.rel_ns);
@@ -1025,8 +1036,6 @@ bool SessionStore::write_snapshot_body(const std::string& session_id, const Pers
         return false;
     }
     wr_.ins_stats.reset();
-    stats.persisted += static_cast<std::uint64_t>(n);
-    stats.useful_bytes += useful;
     return true;
 }
 
@@ -1445,7 +1454,8 @@ SeriesWindow SessionStore::query_series(const std::string& session_id, const std
     while (st.step() == SQLITE_ROW) {
         SeriesPoint p;
         p.rel_ns = st.column_int64(0);
-        if (!st.column_null(1) && st.column_text(2) == "available" && st.column_text(3) == "fresh") {
+        if (!st.column_null(1) && st.column_text(2) == "available" && st.column_text(3) == "fresh"
+            && std::isfinite(st.column_double(1))) {
             p.value = st.column_double(1);
         } else {
             p.gap = true;
@@ -1457,30 +1467,19 @@ SeriesWindow SessionStore::query_series(const std::string& session_id, const std
         win.points = std::move(raw);
     } else {
         win.downsampled = true;
-        const std::size_t buckets = static_cast<std::size_t>(max_points);
+        using Bucket = VisualBucket<std::int64_t>;
+        const auto buckets = std::max<std::size_t>(1, std::max(0, max_points) / Bucket::max_output);
         for (std::size_t b = 0; b < buckets; ++b) {
             const std::size_t a = b * raw.size() / buckets;
             const std::size_t z = (b + 1) * raw.size() / buckets;
             if (a >= z) {
                 continue;
             }
-            SeriesPoint keep = raw[a];
-            bool gap = false;
-            for (std::size_t i = a; i < z; ++i) {
-                if (raw[i].gap) {
-                    gap = true;
-                }
-                if (keep.value && raw[i].value) {
-                    if (*raw[i].value > *keep.value) {
-                        keep = raw[i];
-                    }
-                }
-            }
-            keep.gap = gap && !keep.value;
-            win.points.push_back(keep);
-            if (z > a + 1) {
-                win.points.push_back(raw[z - 1]);
-            }
+            Bucket bucket;
+            for (auto i = a; i < z; ++i) bucket.add(raw[i].rel_ns, raw[i].value);
+            bucket.visit([&](auto t, auto value) {
+                win.points.push_back({t, value, !value});
+            });
         }
     }
     (void)tstart;

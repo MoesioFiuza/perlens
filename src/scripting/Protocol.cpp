@@ -1,10 +1,15 @@
 #include "Protocol.hpp"
 
-#include <arpa/inet.h>
 #include <poll.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
-#include <cstring>
+#include <algorithm>
+#include <cerrno>
+#include <charconv>
+#include <cmath>
+#include <iomanip>
+#include <limits>
 #include <locale>
 #include <sstream>
 
@@ -20,11 +25,45 @@ void append_str(std::ostringstream& o, bool& first, std::string_view k, std::str
 }
 
 void append_num(std::ostringstream& o, bool& first, std::string_view k, double v) {
+    if (!std::isfinite(v)) {
+        return;
+    }
     if (!first) {
         o << ',';
     }
     first = false;
     o << '"' << json_escape(k) << "\":" << v;
+}
+
+void append_num(std::ostringstream& o, bool& first, std::string_view k, std::optional<double> v) {
+    if (v) append_num(o, first, k, *v);
+}
+
+std::optional<double> number(const Json& obj, std::string_view key) {
+    const auto* v = obj.get(key);
+    if (!v || v->type != Json::Type::Number || !std::isfinite(v->n)) return std::nullopt;
+    return v->n;
+}
+
+// JsonMini armazena números em double. Preserve os inteiros longos além de 53 bits.
+constexpr std::int64_t kSafeInteger = (std::int64_t{1} << 53) - 1;
+
+void append_ns(std::ostringstream& o, bool& first, std::string_view key, std::int64_t ns) {
+    if (ns >= -kSafeInteger && ns <= kSafeInteger) {
+        append_num(o, first, key, static_cast<double>(ns));
+    } else {
+        append_str(o, first, key, std::to_string(ns));
+    }
+}
+
+std::int64_t read_ns(const Json& obj, std::string_view key) {
+    if (auto n = number(obj, key); n && std::abs(*n) <= kSafeInteger && std::trunc(*n) == *n)
+        return static_cast<std::int64_t>(*n);
+    const auto text = obj.str(key);
+    std::int64_t ns{};
+    const auto end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, ns);
+    return parsed.ec == std::errc{} && parsed.ptr == end ? ns : 0;
 }
 
 void append_bool(std::ostringstream& o, bool& first, std::string_view k, bool v) {
@@ -40,6 +79,7 @@ bool write_all(int fd, const void* data, std::size_t n) {
     std::size_t off = 0;
     while (off < n) {
         const ssize_t w = ::write(fd, p + off, n - off);
+        if (w < 0 && errno == EINTR) continue;
         if (w <= 0) {
             return false;
         }
@@ -48,24 +88,39 @@ bool write_all(int fd, const void* data, std::size_t n) {
     return true;
 }
 
-bool read_all(int fd, void* data, std::size_t n, int timeout_ms, bool* timed_out) {
+bool ready(int fd, short events, IpcDeadline deadline, std::stop_token stop, bool* timed_out) {
+    using namespace std::chrono;
+    while (!stop.stop_requested()) {
+        int wait = -1;
+        if (deadline != IpcDeadline::max()) {
+            const auto left = ceil<milliseconds>(deadline - steady_clock::now()).count();
+            if (left <= 0) {
+                if (timed_out) *timed_out = true;
+                return false;
+            }
+            wait = static_cast<int>(std::min<std::int64_t>(left, std::numeric_limits<int>::max()));
+        }
+        if (stop.stop_possible() && (wait < 0 || wait > 10)) wait = 10;
+        pollfd pfd{fd, events, 0};
+        const int rc = ::poll(&pfd, 1, wait);
+        if (rc == 0 || (rc < 0 && errno == EINTR)) continue;
+        if (rc < 0 || !(pfd.revents & events)) return false;
+        if (steady_clock::now() >= deadline) {
+            if (timed_out) *timed_out = true;
+            return false;
+        }
+        return !stop.stop_requested();
+    }
+    return false;
+}
+
+bool read_all(int fd, void* data, std::size_t n, IpcDeadline deadline, std::stop_token stop, bool* timed_out) {
     auto* p = static_cast<std::uint8_t*>(data);
     std::size_t off = 0;
     while (off < n) {
-        pollfd pfd{};
-        pfd.fd = fd;
-        pfd.events = POLLIN;
-        const int rc = ::poll(&pfd, 1, timeout_ms);
-        if (rc == 0) {
-            if (timed_out) {
-                *timed_out = true;
-            }
-            return false;
-        }
-        if (rc < 0) {
-            return false;
-        }
+        if (!ready(fd, POLLIN, deadline, stop, timed_out)) return false;
         const ssize_t r = ::read(fd, p + off, n - off);
+        if (r < 0 && (errno == EINTR || errno == EAGAIN)) continue;
         if (r <= 0) {
             return false;
         }
@@ -82,8 +137,11 @@ PackedMetric metric_from(const Json& j) {
     m.freshness = j.str("freshness");
     m.reason = j.str("reason");
     m.entity = j.str("entity");
-    m.available = j.boolean("available");
-    m.value = j.num("value");
+    const auto v = number(j, "value");
+    m.available = j.boolean("available") && v.has_value();
+    if (m.available) m.value = *v;
+    m.timestamp_ns = read_ns(j, "timestamp_ns");
+    m.source = j.str("source");
     return m;
 }
 
@@ -92,6 +150,7 @@ PackedMetric metric_from(const Json& j) {
 std::string encode_request(const IpcRequest& req) {
     std::ostringstream o;
     o.imbue(std::locale::classic());
+    o << std::setprecision(std::numeric_limits<double>::max_digits10);
     o << '{';
     bool first = true;
     append_num(o, first, "v", req.version);
@@ -99,8 +158,10 @@ std::string encode_request(const IpcRequest& req) {
     append_str(o, first, "op", req.op);
     append_str(o, first, "script_id", req.script_id);
     append_str(o, first, "source", req.source);
+    append_str(o, first, "origin", req.origin);
+    append_str(o, first, "session", req.session);
     append_str(o, first, "code", req.code);
-    append_num(o, first, "as_of_ns", static_cast<double>(req.as_of_ns));
+    append_ns(o, first, "as_of_ns", req.as_of_ns);
     o << ",\"metrics\":[";
     bool mf = true;
     for (const auto& m : req.metrics) {
@@ -119,8 +180,10 @@ std::string encode_request(const IpcRequest& req) {
         append_str(o, f, "freshness", m.freshness);
         append_str(o, f, "reason", m.reason);
         append_str(o, f, "entity", m.entity);
+        append_str(o, f, "source", m.source);
+        append_ns(o, f, "timestamp_ns", m.timestamp_ns);
         append_bool(o, f, "available", m.available);
-        append_num(o, f, "value", m.value);
+        if (m.available) append_num(o, f, "value", m.value);
         o << '}';
     }
     o << "],\"stats\":[";
@@ -225,6 +288,7 @@ std::string encode_request(const IpcRequest& req) {
 std::string encode_response(const IpcResponse& res) {
     std::ostringstream o;
     o.imbue(std::locale::classic());
+    o << std::setprecision(std::numeric_limits<double>::max_digits10);
     o << '{';
     bool first = true;
     append_num(o, first, "v", res.version);
@@ -286,7 +350,7 @@ std::string encode_response(const IpcResponse& res) {
         append_str(o, f, "unit", m.unit);
         append_str(o, f, "entity", m.entity);
         append_num(o, f, "value", m.value);
-        append_num(o, f, "timestamp_ns", static_cast<double>(m.timestamp_ns));
+        append_ns(o, f, "timestamp_ns", m.timestamp_ns);
         append_str(o, f, "availability", m.availability);
         o << '}';
     }
@@ -296,8 +360,7 @@ std::string encode_response(const IpcResponse& res) {
 
 std::optional<IpcRequest> decode_request(std::string_view payload) {
     Json root;
-    auto view = payload;
-    if (!json_parse(view, root) || root.type != Json::Type::Object) {
+    if (!json_document(payload, root) || root.type != Json::Type::Object) {
         return std::nullopt;
     }
     IpcRequest req;
@@ -309,8 +372,10 @@ std::optional<IpcRequest> decode_request(std::string_view payload) {
     req.op = root.str("op");
     req.script_id = root.str("script_id");
     req.source = root.str("source");
+    req.origin = root.str("origin");
+    req.session = root.str("session");
     req.code = root.str("code");
-    req.as_of_ns = root.i64("as_of_ns");
+    req.as_of_ns = read_ns(root, "as_of_ns");
     if (const auto* m = root.get("metrics"); m && m->type == Json::Type::Array) {
         for (const auto& item : m->a) {
             if (req.metrics.size() >= kMaxEvidenceMetrics) {
@@ -324,16 +389,17 @@ std::optional<IpcRequest> decode_request(std::string_view payload) {
             PackedStat st;
             st.metric_id = item.str("metric_id");
             st.n = static_cast<int>(item.num("n"));
-            st.sufficient = item.boolean("sufficient");
+            st.sufficient = item.boolean("sufficient") && number(item, "mean") && number(item, "median")
+                && number(item, "ewma") && number(item, "min") && number(item, "max");
             st.mean = item.num("mean");
             st.median = item.num("median");
             st.ewma = item.num("ewma");
             st.min = item.num("min");
             st.max = item.num("max");
-            st.p95_valid = item.boolean("p95_valid");
+            st.p95_valid = st.sufficient && item.boolean("p95_valid") && number(item, "p95");
             st.p95 = item.num("p95");
             req.stats.push_back(std::move(st));
-            if (req.stats.size() >= 64) {
+            if (req.stats.size() >= kMaxEvidenceMetrics) {
                 break;
             }
         }
@@ -344,7 +410,9 @@ std::optional<IpcRequest> decode_request(std::string_view payload) {
             ev.type = item.str("type");
             ev.metric = item.str("metric");
             ev.active = item.boolean("active");
-            ev.observed = item.num("observed");
+            const auto observed = number(item, "observed");
+            if (!observed) continue;
+            ev.observed = *observed;
             req.events.push_back(std::move(ev));
             if (req.events.size() >= 24) {
                 break;
@@ -355,12 +423,12 @@ std::optional<IpcRequest> decode_request(std::string_view payload) {
         for (const auto& item : d->a) {
             PackedStorage s;
             s.id = item.str("id");
-            s.read_iops = item.num("read_iops");
-            s.write_iops = item.num("write_iops");
-            s.queue_depth = item.num("queue_depth");
-            s.busy_percent = item.num("busy_percent");
-            s.busy_percent_raw = item.num("busy_percent_raw");
-            s.read_latency_ms = item.num("read_latency_ms");
+            s.read_iops = number(item, "read_iops");
+            s.write_iops = number(item, "write_iops");
+            s.queue_depth = number(item, "queue_depth");
+            s.busy_percent = number(item, "busy_percent");
+            s.busy_percent_raw = number(item, "busy_percent_raw");
+            s.read_latency_ms = number(item, "read_latency_ms");
             req.storage.push_back(std::move(s));
             if (req.storage.size() >= 8) {
                 break;
@@ -372,8 +440,8 @@ std::optional<IpcRequest> decode_request(std::string_view payload) {
             PackedProcess pr;
             pr.pid = static_cast<std::int32_t>(item.num("pid"));
             pr.name = item.str("name");
-            pr.cpu = item.num("cpu");
-            pr.memory = item.num("memory");
+            pr.cpu = number(item, "cpu");
+            pr.memory = number(item, "memory");
             req.processes.push_back(std::move(pr));
             if (req.processes.size() >= 8) {
                 break;
@@ -390,7 +458,7 @@ std::optional<IpcRequest> decode_request(std::string_view payload) {
             row.lag_steps = static_cast<int>(item.num("lag"));
             row.pairs = static_cast<int>(item.num("pairs"));
             row.window_seconds = static_cast<int>(item.num("window_seconds"));
-            row.valid = item.boolean("valid");
+            row.valid = item.boolean("valid") && number(item, "pearson") && number(item, "spearman");
             row.reason = item.str("reason");
             row.limitation = item.str("limitation");
             req.correlations.push_back(std::move(row));
@@ -410,8 +478,7 @@ std::optional<IpcRequest> decode_request(std::string_view payload) {
 
 std::optional<IpcResponse> decode_response(std::string_view payload) {
     Json root;
-    auto view = payload;
-    if (!json_parse(view, root) || root.type != Json::Type::Object) {
+    if (!json_document(payload, root) || root.type != Json::Type::Object || root.num("v") != kProtocolVersion) {
         return std::nullopt;
     }
     IpcResponse res;
@@ -424,7 +491,7 @@ std::optional<IpcResponse> decode_response(std::string_view payload) {
     res.lua_bytes = static_cast<std::size_t>(root.num("lua_bytes"));
     res.instructions = static_cast<int>(root.num("instructions"));
     res.timeout = root.boolean("timeout");
-    res.isolated = root.boolean("isolated", true);
+    res.isolated = root.boolean("isolated", false);
     if (const auto* w = root.get("warnings"); w && w->type == Json::Type::Array) {
         for (const auto& item : w->a) {
             if (item.type == Json::Type::String) {
@@ -458,8 +525,10 @@ std::optional<IpcResponse> decode_response(std::string_view payload) {
             met.name = item.str("name");
             met.unit = item.str("unit");
             met.entity = item.str("entity");
-            met.value = item.num("value");
-            met.timestamp_ns = item.i64("timestamp_ns");
+            const auto value = number(item, "value");
+            if (!value) continue;
+            met.value = *value;
+            met.timestamp_ns = read_ns(item, "timestamp_ns");
             met.availability = item.str("availability");
             res.metrics.push_back(std::move(met));
         }
@@ -477,19 +546,42 @@ bool write_frame(int fd, std::string_view payload) {
 }
 
 std::optional<std::string> read_frame(int fd, int timeout_ms, bool* timed_out) {
+    const auto deadline = timeout_ms < 0 ? IpcDeadline::max()
+        : std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    return read_frame_until(fd, deadline, {}, timed_out);
+}
+
+bool send_frame_until(int socket, std::string_view payload, IpcDeadline deadline,
+                      std::stop_token stop, bool* timed_out) {
+    if (timed_out) *timed_out = false;
+    if (payload.empty() || payload.size() > kMaxMessageBytes) return false;
+    const std::uint32_t header[]{kIpcMagic, static_cast<std::uint32_t>(payload.size())};
+    for (auto part : {std::string_view(reinterpret_cast<const char*>(header), sizeof(header)), payload}) {
+        while (!part.empty()) {
+            if (!ready(socket, POLLOUT, deadline, stop, timed_out)) return false;
+            const auto n = ::send(socket, part.data(), part.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            if (n <= 0) return false;
+            part.remove_prefix(static_cast<std::size_t>(n));
+        }
+    }
+    return true;
+}
+
+std::optional<std::string> read_frame_until(int fd, IpcDeadline deadline, std::stop_token stop, bool* timed_out) {
     if (timed_out) {
         *timed_out = false;
     }
     std::uint32_t magic = 0;
     std::uint32_t size = 0;
-    if (!read_all(fd, &magic, 4, timeout_ms, timed_out) || magic != kIpcMagic) {
+    if (!read_all(fd, &magic, 4, deadline, stop, timed_out) || magic != kIpcMagic) {
         return std::nullopt;
     }
-    if (!read_all(fd, &size, 4, timeout_ms, timed_out) || size == 0 || size > kMaxMessageBytes) {
+    if (!read_all(fd, &size, 4, deadline, stop, timed_out) || size == 0 || size > kMaxMessageBytes) {
         return std::nullopt;
     }
     std::string payload(size, '\0');
-    if (!read_all(fd, payload.data(), size, timeout_ms, timed_out)) {
+    if (!read_all(fd, payload.data(), size, deadline, stop, timed_out)) {
         return std::nullopt;
     }
     return payload;

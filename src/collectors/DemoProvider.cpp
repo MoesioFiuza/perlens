@@ -7,22 +7,7 @@
 namespace perflens::collectors {
 namespace {
 
-core::MetricSample sample(std::string id,
-                          double value,
-                          std::string unit,
-                          std::string source,
-                          std::chrono::steady_clock::time_point mono,
-                          std::chrono::system_clock::time_point wall) {
-    core::MetricSample s;
-    s.id = std::move(id);
-    s.value = value;
-    s.unit = std::move(unit);
-    s.source = std::move(source);
-    s.status = core::MetricStatus::Available;
-    s.monotonic_ts = mono;
-    s.wall_ts = wall;
-    return s;
-}
+constexpr auto sample = make_sample;
 
 double wave(double t, double offset, double min, double max) {
     const double n = 0.5 + 0.5 * std::sin(t * 0.35 + offset);
@@ -51,8 +36,6 @@ core::TelemetrySnapshot DemoProvider::collect() {
     const double t = static_cast<double>(tick_);
 
     core::TelemetrySnapshot snapshot;
-    snapshot.monotonic_ts = mono;
-    snapshot.wall_ts = wall;
     snapshot.capabilities = capabilities();
     snapshot.collection_state = "demo";
     snapshot.collection_detail = "Demonstração";
@@ -221,6 +204,9 @@ core::TelemetrySnapshot DemoProvider::collect() {
         {.pid = 4188, .name = "browser", .user = "user", .cpu_percent = proc_cpu, .memory_bytes = 1.6e9, .state = "S", .starttime = 1004, .status = core::MetricStatus::Available},
         {.pid = 5201, .name = "perflens", .user = "user", .cpu_percent = 1.8, .memory_bytes = 96e6, .state = "R", .starttime = 1005, .status = core::MetricStatus::Available},
     };
+    for (auto& process : snapshot.processes) {
+        process.cpu_available = true;
+    }
 
     snapshot.storage = {
         {.id = "nvme0n1",
@@ -269,10 +255,16 @@ core::TelemetrySnapshot DemoProvider::collect() {
         {.id = "memory", .duration_ms = 0.04, .ran = true},
         {.id = "storage", .duration_ms = 0.05, .ran = true},
         {.id = "network", .duration_ms = 0.03, .ran = true},
-        {.id = "sensors", .duration_ms = 0.05, .ran = tick_ % 2 == 1},
-        {.id = "processes", .duration_ms = 0.12, .ran = tick_ % 2 == 1},
+        {.id = "sensors", .duration_ms = 0.05, .ran = true},
+        {.id = "processes", .duration_ms = 0.12, .ran = true},
     };
+    for (auto& timing : snapshot.stats.collectors) {
+        timing.monotonic_ts = mono;
+        timing.wall_ts = wall;
+    }
 
+    snapshot.monotonic_ts = std::chrono::steady_clock::now();
+    snapshot.wall_ts = std::chrono::system_clock::now();
     return snapshot;
 }
 

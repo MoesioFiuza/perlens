@@ -1,9 +1,11 @@
 #include "SensorCollector.hpp"
 
+#include "collectors/CollectorCache.hpp"
 #include "platform/linux/Parse.hpp"
 #include "platform/linux/ReadFile.hpp"
 
 #include <charconv>
+#include <cmath>
 #include <filesystem>
 
 namespace perflens::collectors {
@@ -42,14 +44,6 @@ bool parse_channel(std::string_view name, std::string& prefix, int& index) {
     }
     index = value;
     return true;
-}
-
-std::string basename_of(const std::string& path) {
-    const auto slash = path.find_last_of('/');
-    if (slash == std::string::npos || slash + 1 >= path.size()) {
-        return path;
-    }
-    return path.substr(slash + 1);
 }
 
 } // namespace
@@ -168,21 +162,12 @@ void SensorCollector::refresh_inventory() {
 }
 
 void SensorCollector::collect(core::TelemetrySnapshot& snapshot) {
-    const auto now = std::chrono::steady_clock::now();
-    if (channels_.empty() || now - inventory_ts_ > std::chrono::seconds(30)) {
+    read_failures_ = 0;
+    if (inventory_due(inventory_ts_, snapshot.monotonic_ts)) {
         refresh_inventory();
-        inventory_ts_ = now;
     }
     snapshot.sensors.reserve(channels_.size() + 8);
     for (const auto& ch : channels_) {
-        const auto text = linuxos::read_file(ch.input_path, 64);
-        if (!text) {
-            continue;
-        }
-        const auto value = linuxos::parse_f64(*text);
-        if (!value) {
-            continue;
-        }
         core::SensorView view;
         view.id = ch.chip + "." + ch.hwmon + "." + ch.prefix + std::to_string(ch.index);
         view.device = ch.device;
@@ -191,11 +176,19 @@ void SensorCollector::collect(core::TelemetrySnapshot& snapshot) {
         view.controller = ch.controller;
         view.kind = ch.kind;
         view.unit = ch.unit;
-        view.value = *value * ch.scale;
         view.label = ch.label;
         view.crit = ch.crit;
         view.has_crit = ch.has_crit;
-        view.status = core::MetricStatus::Available;
+        const auto text = linuxos::read_file(ch.input_path, 64);
+        const auto value = text ? linuxos::parse_f64(*text) : std::nullopt;
+        if (value && std::isfinite(*value)) {
+            view.value = *value * ch.scale;
+            view.status = core::MetricStatus::Available;
+        } else {
+            ++read_failures_;
+            view.status = text ? core::MetricStatus::Error : linuxos::to_status(text.error());
+            view.unavailable_reason = text ? "Leitura inválida" : std::string(linuxos::to_reason(text.error()));
+        }
         snapshot.sensors.push_back(std::move(view));
     }
 }

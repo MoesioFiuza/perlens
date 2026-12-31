@@ -43,6 +43,7 @@ signals:
 private:
     void rebuild();
     void sortVisibleInPlace();
+    void sortRows(QVector<perflens::core::ProcessRecord>& rows) const;
     [[nodiscard]] bool matches(const perflens::core::ProcessRecord& record) const;
     [[nodiscard]] static QVariantMap toMap(const perflens::core::ProcessRecord& record);
 

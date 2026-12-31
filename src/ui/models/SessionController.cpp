@@ -8,6 +8,7 @@
 #include <QtGlobal>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <iostream>
 #include <mutex>
 
@@ -134,11 +135,11 @@ SessionController::SessionController(bool demonstration, QObject* parent)
         }
     }
 #endif
+    compare_worker_.setMaxThreadCount(1);
     replay_timer_.setInterval(250);
     QObject::connect(&replay_timer_, &QTimer::timeout, this, [this] { tickReplay(); });
     clock_timer_.setInterval(250);
     QObject::connect(&clock_timer_, &QTimer::timeout, this, [this] {
-        applyPendingCompare();
         emit recordingChanged();
     });
     poll_timer_.setInterval(1000);
@@ -151,13 +152,18 @@ SessionController::SessionController(bool demonstration, QObject* parent)
         }
         emit recordingChanged();
         syncClock();
-        applyPendingCompare();
         if (overlay_ == QLatin1String("library")) {
             refreshLibrary();
         }
     });
     poll_timer_.start();
     refreshLibrary();
+}
+
+SessionController::~SessionController() {
+    cancelFrameCompare();
+    // O worker usa o store e o contexto Qt até enfileirar a resposta.
+    compare_worker_.waitForDone();
 }
 
 namespace {
@@ -292,27 +298,11 @@ QVariantMap SessionController::frameCompareToVariant(const perflens::sessions::F
     return m;
 }
 
-void SessionController::applyPendingCompare() {
-    std::optional<perflens::sessions::FrameCompareResult> got;
-    std::uint64_t gen = 0;
-    {
-        std::lock_guard lock(compare_mutex_);
-        if (!compare_pending_) {
-            return;
-        }
-        gen = compare_pending_gen_;
-        got = std::move(compare_pending_);
-        compare_pending_.reset();
-    }
-    if (gen != compare_gen_.load()) {
-        return;
-    }
-    last_frame_compare_ = got;
-    compare_ = frameCompareToVariant(*got);
+void SessionController::cancelFrameCompare() {
+    if (compare_cancel_) compare_cancel_->store(true);
+    compare_cancel_.reset();
+    compare_worker_.clear();
     compare_busy_ = false;
-    last_error_ = QString::fromStdString(got->error);
-    emit compareChanged();
-    emit recordingChanged();
 }
 
 void SessionController::onTick(const perflens::core::TelemetrySnapshot& snapshot,
@@ -320,14 +310,26 @@ void SessionController::onTick(const perflens::core::TelemetrySnapshot& snapshot
                                const std::vector<perflens::temporal::TemporalEvent>& events,
                                const perflens::platform::linuxos::SystemIdentity& identity, int interval_ms,
                                std::string_view lua_manifest) {
+    onSharedTick(std::make_shared<const perflens::core::TelemetrySnapshot>(snapshot),
+                 diagnostics, events, identity, interval_ms, lua_manifest);
+}
+
+void SessionController::onSharedTick(std::shared_ptr<const perflens::core::TelemetrySnapshot> snapshot,
+                                    const std::vector<perflens::diagnostics::DiagnosticRecord>& diagnostics,
+                                    const std::vector<perflens::temporal::TemporalEvent>& events,
+                                    const perflens::platform::linuxos::SystemIdentity& identity, int interval_ms,
+                                    std::string_view lua_manifest) {
+    if (!snapshot) return;
+    std::shared_ptr<const perflens::core::TelemetrySnapshot> previous;
     {
         std::lock_guard lock(tick_mutex_);
+        previous = std::move(last_snapshot_);
         last_snapshot_ = snapshot;
         identity_ = identity;
         interval_ms_ = interval_ms;
-        lua_manifest_ = std::string(lua_manifest);
+        lua_manifest_ = lua_manifest;
     }
-    recorder_.ingest(snapshot, diagnostics, events);
+    recorder_.ingest(*snapshot, diagnostics, events);
 }
 
 QString SessionController::recorderState() const {
@@ -361,27 +363,27 @@ void SessionController::refreshLibrary() {
 
 bool SessionController::startRecording(const QString& name, const QString& description,
                                        const QString& application, const QString& notes) {
-    perflens::core::TelemetrySnapshot snap;
+    std::shared_ptr<const perflens::core::TelemetrySnapshot> snap;
     perflens::platform::linuxos::SystemIdentity ident;
     int interval = 1000;
     std::string manifest;
     {
         std::lock_guard lock(tick_mutex_);
-        if (!last_snapshot_) {
-            last_error_ = QStringLiteral("Aguardar a primeira amostra.");
-            emit recordingChanged();
-            return false;
-        }
-        snap = *last_snapshot_;
+        snap = last_snapshot_;
         ident = identity_;
         interval = interval_ms_;
         manifest = lua_manifest_;
+    }
+    if (!snap) {
+        last_error_ = QStringLiteral("Aguardar a primeira amostra.");
+        emit recordingChanged();
+        return false;
     }
     perflens::sessions::WorkloadMeta w;
     w.application = application.toStdString();
     w.notes = notes.toStdString();
     std::string error;
-    const bool ok = recorder_.start(name.toStdString(), description.toStdString(), w, snap, ident, qVersion(),
+    const bool ok = recorder_.start(name.toStdString(), description.toStdString(), std::move(w), *snap, ident, qVersion(),
                                     manifest, interval, error);
     if (!ok) {
         last_error_ = QString::fromStdString(error);
@@ -444,6 +446,11 @@ void SessionController::addMarker(const QString& kind, const QString& title, con
 
 void SessionController::setOverlay(const QString& name) {
     overlay_ = name;
+    if (name != QLatin1String("compare") && compare_busy_) {
+        cancelFrameCompare();
+        compare_.clear();
+        emit compareChanged();
+    }
     if (name == QLatin1String("library")) {
         refreshLibrary();
     }
@@ -452,7 +459,8 @@ void SessionController::setOverlay(const QString& name) {
 
 void SessionController::renameSession(const QString& id, const QString& name) {
     std::string error;
-    recorder_.store().rename(id.toStdString(), name.toStdString(), error);
+    if (!recorder_.store().rename(id.toStdString(), name.toStdString(), error) && error.empty())
+        error = "Não foi possível renomear a sessão.";
     last_error_ = QString::fromStdString(error);
     refreshLibrary();
 }
@@ -586,6 +594,8 @@ void SessionController::closeReplay() {
 }
 
 void SessionController::compare(const QString& a, const QString& b, const QString& align) {
+    cancelFrameCompare();
+    last_frame_compare_.reset();
     auto mode = perflens::sessions::AlignMode::Relative;
     if (align == QLatin1String("normalized")) {
         mode = perflens::sessions::AlignMode::Normalized;
@@ -631,6 +641,8 @@ void SessionController::compare(const QString& a, const QString& b, const QStrin
 
 void SessionController::compareFrames(const QString& a, const QString& b, const QString& streamA,
                                       const QString& streamB, qint64 a0, qint64 a1, qint64 b0, qint64 b1) {
+    cancelFrameCompare();
+    last_frame_compare_.reset();
     compare_a_ = a;
     compare_b_ = b;
     compare_stream_a_ = streamA;
@@ -641,13 +653,8 @@ void SessionController::compareFrames(const QString& a, const QString& b, const 
     compare_b1_ = b1;
     overlay_ = QStringLiteral("compare");
     compare_busy_ = true;
-    QVariantMap busy = compare_;
-    busy.insert(QStringLiteral("mode"), QStringLiteral("frames"));
-    busy.insert(QStringLiteral("busy"), true);
-    compare_ = busy;
-    emit overlayChanged();
-    emit compareChanged();
-    const auto gen = ++compare_gen_;
+    compare_ = {{QStringLiteral("mode"), QStringLiteral("frames")}, {QStringLiteral("busy"), true}};
+    compare_cancel_ = std::make_shared<std::atomic<bool>>(false);
     const bool demo_ids = a.startsWith(QLatin1String("demo:"));
     auto req = perflens::sessions::FrameCompareRequest{};
     req.session_a = a.toStdString();
@@ -662,21 +669,27 @@ void SessionController::compareFrames(const QString& a, const QString& b, const 
     req.b1 = b1;
     const auto scene = demo_ids ? a.mid(5).toStdString() : std::string{};
     const auto* store = &recorder_.store();
-    std::thread([this, gen, req, scene, store] {
-        perflens::sessions::FrameCompareResult r;
-        if (!scene.empty()) {
-            r = perflens::sessions::demo_frame_compare(scene);
-        } else {
-            r = perflens::sessions::compare_frame_sessions(*store, req);
-        }
-        std::lock_guard lock(compare_mutex_);
-        if (gen != compare_gen_.load()) {
-            return;
-        }
-        compare_pending_ = std::move(r);
-        compare_pending_gen_ = gen;
-        QMetaObject::invokeMethod(this, [this] { applyPendingCompare(); }, Qt::QueuedConnection);
-    }).detach();
+    compare_worker_.start([this, token = compare_cancel_, req = std::move(req), scene, store] {
+        if (token->load()) return;
+        auto result = std::make_shared<const perflens::sessions::FrameCompareResult>(
+            scene.empty() ? perflens::sessions::compare_frame_sessions(*store, req, token.get())
+                          : perflens::sessions::demo_frame_compare(scene));
+        if (token->load()) return;
+        auto map = frameCompareToVariant(*result);
+        if (token->load()) return;
+        QMetaObject::invokeMethod(this, [this, token, result, map = std::move(map)]() mutable {
+            if (compare_cancel_ != token) return;
+            compare_cancel_.reset();
+            last_frame_compare_ = result;
+            compare_ = std::move(map);
+            compare_busy_ = false;
+            last_error_ = QString::fromStdString(result->error);
+            emit compareChanged();
+            emit recordingChanged();
+        }, Qt::QueuedConnection);
+    });
+    emit overlayChanged();
+    emit compareChanged();
 }
 
 void SessionController::swapFrameCompare() {
@@ -762,19 +775,27 @@ bool SessionController::exportJson(const QString& id, const QString& path, bool 
 }
 
 void SessionController::persistDerived(const QVariantList& samples, const QString& scriptId,
-                                       const QString& scriptHash) {
-    if (recorder_.state() != perflens::sessions::RecorderState::Recording) {
-        return;
-    }
-    std::vector<perflens::sessions::PersistSample> out;
+                                       const QString& scriptHash,
+                                       const perflens::sessions::Recorder::RecordingPoint& point) {
+    if (scriptHash.size() != 64 || point.session.empty() || point.origin != (demonstration_ ? "demo" : "live")) return;
+    const auto origin = QString::fromStdString(point.origin);
+    const auto session = QString::fromStdString(point.session);
+    std::vector<perflens::sessions::Recorder::DerivedSample> out;
+    out.reserve(8);
     for (const auto& row : samples) {
         const auto m = row.toMap();
-        const auto id = m.value(QStringLiteral("id")).toString().toStdString();
-        if (id.rfind("custom.", 0) != 0) {
-            continue;
-        }
+        const auto op = m.value(QStringLiteral("op")).toString();
+        if (m.value(QStringLiteral("origin")).toString() != origin
+            || m.value(QStringLiteral("session")).toString() != session
+            || m.value(QStringLiteral("source")).toString() != origin
+            || (op != QLatin1String("eval") && op != QLatin1String("periodic"))) continue;
+        bool at_ok = false, value_ok = false;
+        const auto at = m.value(QStringLiteral("at")).toLongLong(&at_ok);
+        const auto value = m.value(QStringLiteral("value")).toDouble(&value_ok);
+        if (!at_ok || at != point.at_ns || !value_ok || !std::isfinite(value)) continue;
         perflens::sessions::PersistSample s;
-        s.metric_id = id;
+        s.metric_id = m.value(QStringLiteral("id")).toString().toStdString();
+        if (!s.metric_id.starts_with("custom.")) continue;
         s.unit = m.value(QStringLiteral("unit")).toString().toStdString();
         s.entity = m.value(QStringLiteral("entity")).toString().toStdString();
         s.status = m.value(QStringLiteral("availability")).toString().toStdString();
@@ -782,20 +803,16 @@ void SessionController::persistDerived(const QVariantList& samples, const QStrin
             s.status = "available";
         }
         s.freshness = "fresh";
-        const auto origin = m.value(QStringLiteral("origin")).toString();
-        const auto session = m.value(QStringLiteral("session")).toString();
-        const auto at = m.value(QStringLiteral("at")).toLongLong();
-        const auto op = m.value(QStringLiteral("op")).toString();
         s.reason = "script=" + scriptId.toStdString() + " sha256=" + scriptHash.toStdString()
-            + " origin=" + (origin.isEmpty() ? "custom" : origin.toStdString())
-            + " session=" + session.toStdString()
+            + " origin=" + point.origin + " session=" + point.session
+            + " generation=" + std::to_string(point.generation)
             + " op=" + op.toStdString()
             + " t=" + std::to_string(at);
-        s.value = m.value(QStringLiteral("value")).toDouble();
-        out.push_back(std::move(s));
+        s.value = value;
+        out.push_back({at, std::move(s)});
         if (out.size() >= 8) {
             break;
         }
     }
-    recorder_.ingest_derived(std::move(out));
+    recorder_.ingest_derived(point, std::move(out));
 }

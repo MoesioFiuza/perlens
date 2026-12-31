@@ -187,9 +187,19 @@ int main() {
                                                       (src / "native-capture").string(),
                                                       perflens::core::kAppVersion, err),
            "instalar integração");
-    const auto st = perflens::apps::inspect_heroic_integration(perflens::core::kAppVersion);
+    const auto inspect = [&] {
+        return perflens::apps::inspect_heroic_integration(perflens::core::kAppVersion,
+                                                          (src / "perflens-run").string(),
+                                                          (src / "native-capture").string());
+    };
+    const auto st = inspect();
     expect(st.current && st.present, "integração atual");
     expect(st.prefix.find(isolated.string()) == 0, "prefixo derivado de HOME");
+    std::ofstream(src / "native-capture" / "VK_LAYER_PERFLENS_frame_capture.json") << "[]";
+    const auto changed = inspect();
+    expect(!changed.current && changed.update_available, "manifesto diferente com mesmo tamanho e versão");
+    const auto unknown = perflens::apps::inspect_heroic_integration(perflens::core::kAppVersion);
+    expect(!unknown.current && !unknown.update_available, "sem referência não se infere atualização");
     expect(perflens::apps::remove_heroic_integration(err) && !perflens::apps::inspect_heroic_integration().present,
            "remover integração");
 

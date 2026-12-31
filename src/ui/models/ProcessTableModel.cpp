@@ -36,17 +36,20 @@ QVariant ProcessTableModel::data(const QModelIndex& index, int role) const {
     case Pid:
         return row.pid;
     case Name:
-        return QString::fromStdString(row.name);
+        return row.name.empty() ? QStringLiteral("—") : QString::fromStdString(row.name);
     case User:
-        return QString::fromStdString(row.user);
+        return row.user.empty() ? QStringLiteral("—") : QString::fromStdString(row.user);
     case Cpu:
-        return QLocale().toString(row.cpu_percent, 'f', 1);
+        return row.cpu_available ? QLocale().toString(row.cpu_percent, 'f', 1) : QStringLiteral("—");
     case Memory: {
+        if (row.memory_bytes < 0) {
+            return QStringLiteral("—");
+        }
         const double mib = row.memory_bytes / (1024.0 * 1024.0);
         return QLocale().toString(mib, 'f', 0) + QStringLiteral(" MiB");
     }
     case State:
-        return QString::fromStdString(row.state);
+        return row.state.empty() ? QStringLiteral("—") : QString::fromStdString(row.state);
     default:
         return {};
     }
@@ -100,7 +103,10 @@ QVariantMap ProcessTableModel::toMap(const perflens::core::ProcessRecord& record
     map.insert(QStringLiteral("name"), QString::fromStdString(record.name));
     map.insert(QStringLiteral("user"), QString::fromStdString(record.user));
     map.insert(QStringLiteral("uid"), record.uid);
-    map.insert(QStringLiteral("cpu"), record.cpu_percent);
+    map.insert(QStringLiteral("cpuAvailable"), record.cpu_available);
+    map.insert(QStringLiteral("cpu"), record.cpu_available ? QVariant(record.cpu_percent) : QVariant{});
+    map.insert(QStringLiteral("metadataReused"), record.metadata_reused);
+    map.insert(QStringLiteral("reused"), record.reused);
     map.insert(QStringLiteral("memory"), record.memory_bytes);
     map.insert(QStringLiteral("state"), QString::fromStdString(record.state));
     map.insert(QStringLiteral("threads"), record.threads);
@@ -108,8 +114,10 @@ QVariantMap ProcessTableModel::toMap(const perflens::core::ProcessRecord& record
     map.insert(QStringLiteral("starttime"), QVariant::fromValue(qulonglong(record.starttime)));
     map.insert(QStringLiteral("ppid"), record.ppid);
     map.insert(QStringLiteral("cpuTime"), record.cpu_time_seconds);
-    map.insert(QStringLiteral("minflt"), QVariant::fromValue(qulonglong(record.minflt)));
-    map.insert(QStringLiteral("majflt"), QVariant::fromValue(qulonglong(record.majflt)));
+    map.insert(QStringLiteral("minflt"), record.minflt_available
+                   ? QVariant::fromValue(qulonglong(record.minflt)) : QVariant{});
+    map.insert(QStringLiteral("majflt"), record.majflt_available
+                   ? QVariant::fromValue(qulonglong(record.majflt)) : QVariant{});
     map.insert(QStringLiteral("ioAvailable"), record.io_available);
     map.insert(QStringLiteral("readBytes"), record.read_bytes);
     map.insert(QStringLiteral("writeBytes"), record.write_bytes);
@@ -132,15 +140,8 @@ int ProcessTableModel::findRow(int pid, qulonglong starttime) const {
     if (pid <= 0) {
         return -1;
     }
-    if (starttime != 0) {
-        for (int i = 0; i < visible_.size(); ++i) {
-            if (visible_.at(i).pid == pid && visible_.at(i).starttime == starttime) {
-                return i;
-            }
-        }
-    }
     for (int i = 0; i < visible_.size(); ++i) {
-        if (visible_.at(i).pid == pid) {
+        if (visible_.at(i).pid == pid && visible_.at(i).starttime == starttime) {
             return i;
         }
     }
@@ -154,14 +155,14 @@ void ProcessTableModel::replace(const std::vector<perflens::core::ProcessRecord>
         all_.push_back(record);
     }
 
-    QHash<QPair<int, qulonglong>, perflens::core::ProcessRecord> incoming;
+    QHash<QPair<int, qulonglong>, const perflens::core::ProcessRecord*> incoming;
     int filtered = 0;
     for (const auto& record : all_) {
         if (!matches(record)) {
             continue;
         }
         ++filtered;
-        incoming.insert({record.pid, qulonglong(record.starttime)}, record);
+        incoming.insert({record.pid, qulonglong(record.starttime)}, &record);
     }
     bool structural = filtered != visible_.size();
     if (!structural) {
@@ -172,17 +173,25 @@ void ProcessTableModel::replace(const std::vector<perflens::core::ProcessRecord>
             }
         }
     }
-    if (!structural && !visible_.isEmpty()) {
+    if (!structural) {
+        if (visible_.isEmpty()) {
+            return;
+        }
+        bool availability_changed = false;
         for (int i = 0; i < visible_.size(); ++i) {
-            visible_[i] = incoming.value({visible_.at(i).pid, qulonglong(visible_.at(i).starttime)});
+            auto& row = visible_[i];
+            const auto* current = incoming.value({row.pid, qulonglong(row.starttime)});
+            if (sort_column_ == Cpu && row.cpu_available != current->cpu_available) {
+                availability_changed = true;
+            }
+            row = *current;
         }
         ++updates_since_sort_;
-        if (updates_since_sort_ >= 5) {
+        if (availability_changed || updates_since_sort_ >= 5) {
             updates_since_sort_ = 0;
             sortVisibleInPlace();
-        } else {
-            emit dataChanged(index(0, 0), index(visible_.size() - 1, ColumnCount - 1));
         }
+        emit dataChanged(index(0, 0), index(visible_.size() - 1, ColumnCount - 1));
         return;
     }
     updates_since_sort_ = 0;
@@ -211,27 +220,7 @@ void ProcessTableModel::sortVisibleInPlace() {
             keys.push_back({-1, 0});
         }
     }
-    const auto less = [this](const perflens::core::ProcessRecord& a,
-                             const perflens::core::ProcessRecord& b) {
-        switch (sort_column_) {
-        case Pid:
-            return a.pid < b.pid;
-        case Name:
-            return a.name < b.name;
-        case User:
-            return a.user < b.user;
-        case Memory:
-            return a.memory_bytes < b.memory_bytes;
-        case State:
-            return a.state < b.state;
-        case Cpu:
-        default:
-            return a.cpu_percent < b.cpu_percent;
-        }
-    };
-    std::sort(visible_.begin(), visible_.end(), [&](const auto& a, const auto& b) {
-        return sort_order_ == Qt::AscendingOrder ? less(a, b) : less(b, a);
-    });
+    sortRows(visible_);
     QModelIndexList next_indexes;
     for (int i = 0; i < keys.size(); ++i) {
         int row = -1;
@@ -244,13 +233,7 @@ void ProcessTableModel::sortVisibleInPlace() {
     emit layoutChanged();
 }
 
-void ProcessTableModel::rebuild() {
-    QVector<perflens::core::ProcessRecord> next;
-    for (const auto& record : all_) {
-        if (matches(record)) {
-            next.push_back(record);
-        }
-    }
+void ProcessTableModel::sortRows(QVector<perflens::core::ProcessRecord>& rows) const {
     const auto less = [this](const perflens::core::ProcessRecord& a,
                              const perflens::core::ProcessRecord& b) {
         switch (sort_column_) {
@@ -269,9 +252,28 @@ void ProcessTableModel::rebuild() {
             return a.cpu_percent < b.cpu_percent;
         }
     };
-    std::sort(next.begin(), next.end(), [&](const auto& a, const auto& b) {
+    std::stable_sort(rows.begin(), rows.end(), [&](const auto& a, const auto& b) {
+        if (sort_column_ == Cpu && a.cpu_available != b.cpu_available) {
+            return a.cpu_available;
+        }
+        if (sort_column_ == Memory && (a.memory_bytes < 0) != (b.memory_bytes < 0)) {
+            return a.memory_bytes >= 0;
+        }
+        if (sort_column_ == User && a.user.empty() != b.user.empty()) {
+            return !a.user.empty();
+        }
         return sort_order_ == Qt::AscendingOrder ? less(a, b) : less(b, a);
     });
+}
+
+void ProcessTableModel::rebuild() {
+    QVector<perflens::core::ProcessRecord> next;
+    for (const auto& record : all_) {
+        if (matches(record)) {
+            next.push_back(record);
+        }
+    }
+    sortRows(next);
     bool same_identity = next.size() == visible_.size();
     if (same_identity) {
         for (int i = 0; i < next.size(); ++i) {

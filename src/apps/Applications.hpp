@@ -44,6 +44,8 @@ struct HeroicIntegration {
     bool present{false};
     bool current{false};
     std::string detail;
+    bool source_available{false};
+    bool update_available{false};
 };
 
 struct LaunchPlan {
@@ -57,7 +59,9 @@ struct LaunchPlan {
 [[nodiscard]] std::vector<Application> discover_steam();
 [[nodiscard]] std::vector<Application> discover_heroic();
 [[nodiscard]] std::string heroic_integration_prefix();
-[[nodiscard]] HeroicIntegration inspect_heroic_integration(std::string_view expected_version = {});
+[[nodiscard]] HeroicIntegration inspect_heroic_integration(std::string_view expected_version = {},
+                                                          std::string_view source_wrapper = {},
+                                                          std::string_view source_layer_dir = {});
 bool install_heroic_integration(std::string_view source_wrapper, std::string_view source_layer_dir,
                                 std::string_view version, std::string& error);
 bool remove_heroic_integration(std::string& error);

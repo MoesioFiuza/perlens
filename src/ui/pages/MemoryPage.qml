@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls
 import QtQuick.Layouts
 import PerfLens
 import "../Format.js" as Format
@@ -7,100 +8,144 @@ PageScaffold {
     indexLabel: "04"
     title: I18n.memory
 
+    component Reading: RowLayout {
+        id: reading
+        required property string label
+        required property string key
+        property string detail: ""
+        property string unit: metric && metric.unit || ""
+        readonly property var metric: telemetry.metrics["memory." + key]
+        readonly property bool present: Format.metricAvailable(metric)
+        Layout.fillWidth: true
+        spacing: Theme.space8
+        Text {
+            Layout.fillWidth: true
+            text: reading.label
+            color: Theme.textSecondary
+            font.family: Theme.fontUi
+            font.pixelSize: Theme.meta
+            wrapMode: Text.WordWrap
+        }
+        Text {
+            text: !reading.present ? "—" : reading.key.endsWith("_bytes") ? Format.bytes(reading.metric.value)
+                  : reading.metric.display + " " + reading.unit
+            color: reading.present ? Theme.text : Theme.unavailable
+            font.family: Theme.fontMono
+            font.pixelSize: Theme.body
+            Accessible.name: reading.label + ": " + text
+        }
+        HoverHandler { id: hover }
+        ToolTip.visible: hover.hovered && ToolTip.text.length > 0
+        ToolTip.text: present ? detail : (metric && metric.reason) || I18n.unavailable
+    }
+
+    component Capacity: GeometricFrame {
+        id: capacity
+        property bool swap: false
+        readonly property var usage: telemetry.metrics[swap ? "memory.swap_ratio" : "memory.used_ratio"]
+        readonly property var total: telemetry.metrics[swap ? "memory.swap_total_bytes" : "memory.total_bytes"]
+        readonly property var availableRam: telemetry.metrics["memory.available_bytes"]
+        readonly property bool absent: swap && Format.metricAvailable(total) && total.value === 0
+        readonly property bool estimated: !swap && Format.metricAvailable(usage)
+                                          && !!availableRam && availableRam.status === "unsupported"
+        Layout.fillWidth: true
+        Layout.fillHeight: true
+        Layout.preferredWidth: 1
+        ColumnLayout {
+            width: parent.width
+            spacing: Theme.space8
+            RowLayout {
+                Layout.fillWidth: true
+                Text {
+                    Layout.fillWidth: true
+                    text: capacity.swap ? I18n.swap : I18n.ram
+                    color: Theme.text
+                    font.family: Theme.fontDisplay
+                    font.pixelSize: Theme.subtitle
+                    font.weight: Font.DemiBold
+                    font.capitalization: Font.AllUppercase
+                }
+                Text {
+                    text: capacity.absent ? qsTr("Sem swap")
+                          : Format.metricAvailable(capacity.usage) ? (capacity.estimated ? "≈ " : "") + capacity.usage.display + " %" : "—"
+                    color: Format.metricAvailable(capacity.usage) ? Theme.text : Theme.unavailable
+                    font.family: Theme.fontMono
+                    font.pixelSize: capacity.absent ? Theme.body : 24
+                    HoverHandler { id: hover }
+                    ToolTip.visible: hover.hovered && ToolTip.text.length > 0
+                    ToolTip.text: capacity.estimated ? qsTr("Estimativa com memória livre, buffers e cache.")
+                                  : (capacity.usage && capacity.usage.reason) || ""
+                }
+            }
+            CapacityBar {
+                Layout.fillWidth: true
+                available: Format.metricAvailable(capacity.usage)
+                ratio: available ? capacity.usage.value / 100 : 0
+            }
+            Reading {
+                label: capacity.estimated ? qsTr("Uso estimado") : I18n.inUse
+                key: capacity.swap ? "swap_used_bytes" : "used_bytes"
+            }
+            Reading { label: I18n.total; key: capacity.swap ? "swap_total_bytes" : "total_bytes" }
+            Reading {
+                label: capacity.swap ? qsTr("Capacidade da zram") : I18n.available
+                key: capacity.swap ? "zram.total_bytes" : "available_bytes"
+                detail: capacity.swap ? qsTr("Capacidade lógica. Pode fazer parte da swap.")
+                                      : qsTr("Estimativa do kernel para uso sem paginação em swap.")
+            }
+        }
+    }
+
+    component Section: ColumnLayout {
+        id: section
+        required property string heading
+        Layout.fillWidth: true
+        Layout.preferredWidth: 1
+        Layout.alignment: Qt.AlignTop
+        spacing: Theme.space8
+        PanelSection { title: section.heading }
+        Rectangle { Layout.fillWidth: true; implicitHeight: Theme.hairline; color: Theme.structure }
+    }
+
     PanelBody {
         anchors.fill: parent
 
         GridLayout {
             Layout.fillWidth: true
-            columns: width >= 900 ? 3 : (width >= 560 ? 2 : 1)
-            columnSpacing: Theme.space8
-            rowSpacing: Theme.space8
-
-            MetricCard {
-                label: I18n.ram
-                metric: telemetry.metrics["memory.used_ratio"] || {}
-                secondary: telemetry.metrics["memory.used_bytes"] && telemetry.metrics["memory.used_bytes"].available
-                           ? telemetry.metrics["memory.used_bytes"].display + " " + I18n.inUse
-                           : ""
+            Layout.maximumWidth: 1080
+            Layout.alignment: Qt.AlignHCenter
+            columns: width >= 570 ? 2 : 1
+            columnSpacing: Theme.space24
+            rowSpacing: Theme.space16
+            Capacity {}
+            Capacity { swap: true }
+            Section {
+                heading: qsTr("Páginas de memória")
+                Reading { label: I18n.free; key: "free_bytes"; detail: qsTr("RAM sem uso, sem incluir cache recuperável.") }
+                Reading { label: I18n.anonymous; key: "anon_bytes" }
+                Reading { label: I18n.shared; key: "shared_bytes"; detail: qsTr("Também pode entrar na contagem de cache.") }
+                Reading { label: qsTr("A gravar"); key: "dirty_bytes" }
+                Reading { label: qsTr("Em gravação"); key: "writeback_bytes" }
             }
-            MetricCard {
-                label: I18n.available
-                metric: telemetry.metrics["memory.available_bytes"] || {}
-                secondary: telemetry.metrics["memory.total_bytes"] && telemetry.metrics["memory.total_bytes"].available
-                           ? I18n.total + " " + telemetry.metrics["memory.total_bytes"].display
-                           : ""
+            Section {
+                heading: qsTr("Cache e buffers")
+                Reading { label: qsTr("Cache de páginas"); key: "cache_bytes" }
+                Reading { label: qsTr("Buffers"); key: "buffers_bytes" }
+                Reading { label: qsTr("Slab"); key: "slab_bytes" }
+                Reading { label: qsTr("Slab recuperável"); key: "sreclaimable_bytes" }
+                Reading { label: qsTr("Slab não recuperável"); key: "sunreclaim_bytes" }
             }
-            MetricCard {
-                label: I18n.swap
-                metric: telemetry.metrics["memory.swap_ratio"] || {}
-                secondary: telemetry.metrics["memory.swap_used_bytes"] && telemetry.metrics["memory.swap_used_bytes"].available
-                           ? telemetry.metrics["memory.swap_used_bytes"].display + " " + I18n.inUse
-                           : ""
+            Section {
+                heading: qsTr("Paginação")
+                Reading { label: qsTr("Entrada de swap"); key: "swap_in_per_s"; unit: qsTr("pág/s") }
+                Reading { label: qsTr("Saída de swap"); key: "swap_out_per_s"; unit: qsTr("pág/s") }
+                Reading { label: qsTr("Falhas de página"); key: "faults.min_per_s" }
+                Reading { label: qsTr("Falhas com E/S"); key: "faults.maj_per_s" }
             }
-        }
-
-        PanelSection {
-            title: I18n.distribution
-        }
-
-        GridLayout {
-            Layout.fillWidth: true
-            columns: width >= 980 ? 4 : 2
-            columnSpacing: Theme.space8
-            rowSpacing: Theme.space8
-            Repeater {
-                model: [
-                    { k: I18n.free, id: "memory.free_bytes" },
-                    { k: "Cache", id: "memory.cache_bytes" },
-                    { k: "Buffers", id: "memory.buffers_bytes" },
-                    { k: I18n.anonymous, id: "memory.anon_bytes" },
-                    { k: I18n.shared, id: "memory.shared_bytes" },
-                    { k: "Slab", id: "memory.slab_bytes" },
-                    { k: "SReclaimable", id: "memory.sreclaimable_bytes" },
-                    { k: "Dirty", id: "memory.dirty_bytes" },
-                    { k: "Writeback", id: "memory.writeback_bytes" },
-                    { k: "Swap in", id: "memory.swap_in_per_s" },
-                    { k: "Swap out", id: "memory.swap_out_per_s" },
-                    { k: "Minor faults", id: "memory.faults.min_per_s" },
-                    { k: "Major faults", id: "memory.faults.maj_per_s" },
-                    { k: "zram", id: "memory.zram.total_bytes" },
-                    { k: "PSI full", id: "memory.pressure.full.avg10" }
-                ]
-                SensorIndicator {
-                    Layout.fillWidth: true
-                    label: modelData.k
-                    display: {
-                        const m = telemetry.metrics[modelData.id]
-                        return m && m.available ? m.display : "—"
-                    }
-                    unit: {
-                        const m = telemetry.metrics[modelData.id]
-                        return m && m.unit ? m.unit : ""
-                    }
-                    available: !!(telemetry.metrics[modelData.id] && telemetry.metrics[modelData.id].available)
-                    reason: telemetry.metrics[modelData.id] && telemetry.metrics[modelData.id].reason
-                            ? telemetry.metrics[modelData.id].reason : "Indisponível"
-                }
-            }
-        }
-
-        ColumnLayout {
-            Layout.fillWidth: true
-            Layout.maximumWidth: 920
-            spacing: Theme.space8
-            CapacityBar {
-                Layout.fillWidth: true
-                ratio: telemetry.metrics["memory.used_ratio"] && telemetry.metrics["memory.used_ratio"].available
-                       ? telemetry.metrics["memory.used_ratio"].value / 100 : 0
-                available: !!(telemetry.metrics["memory.used_ratio"] && telemetry.metrics["memory.used_ratio"].available)
-                label: available ? "RAM  " + Format.metricText(telemetry.metrics["memory.used_ratio"]) + " %" : "RAM indisponível"
-            }
-            CapacityBar {
-                Layout.fillWidth: true
-                ratio: telemetry.metrics["memory.swap_ratio"] && telemetry.metrics["memory.swap_ratio"].available
-                       ? telemetry.metrics["memory.swap_ratio"].value / 100 : 0
-                available: !!(telemetry.metrics["memory.swap_ratio"] && telemetry.metrics["memory.swap_ratio"].available)
-                label: available ? "Swap  " + Format.metricText(telemetry.metrics["memory.swap_ratio"]) + " %" : "Swap indisponível"
+            Section {
+                heading: qsTr("Pressão de memória · 10 s")
+                Reading { label: qsTr("Alguma tarefa em espera"); key: "pressure.some.avg10" }
+                Reading { label: qsTr("Todas em espera"); key: "pressure.full.avg10" }
             }
         }
 
@@ -136,24 +181,6 @@ PageScaffold {
                 available: !!(telemetry.metrics["memory.swap_ratio"] && telemetry.metrics["memory.swap_ratio"].available)
                 emptyReason: (telemetry.metrics["memory.swap_ratio"] && telemetry.metrics["memory.swap_ratio"].reason) || I18n.unavailable
                 stroke: Theme.seriesB
-            }
-        }
-
-        RowLayout {
-            Layout.fillWidth: true
-            visible: !!(telemetry.metrics["memory.pressure.some.avg10"] && telemetry.metrics["memory.pressure.some.avg10"].available)
-            spacing: Theme.space16
-            Text {
-                text: "PSI some avg10"
-                color: Theme.textSecondary
-                font.family: Theme.fontMono
-                font.pixelSize: Theme.meta
-            }
-            Text {
-                text: Format.metricText(telemetry.metrics["memory.pressure.some.avg10"]) + " %"
-                color: Theme.text
-                font.family: Theme.fontMono
-                font.pixelSize: Theme.body
             }
         }
 

@@ -11,6 +11,7 @@ namespace perflens::collectors {
 class SensorCollector {
 public:
     void collect(core::TelemetrySnapshot& snapshot);
+    [[nodiscard]] int last_read_failures() const noexcept { return read_failures_; }
 
 private:
     struct Channel {
@@ -33,6 +34,7 @@ private:
     void refresh_inventory();
 
     std::vector<Channel> channels_;
+    int read_failures_{0};
     std::chrono::steady_clock::time_point inventory_ts_{};
 };
 

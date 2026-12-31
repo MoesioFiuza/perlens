@@ -2,8 +2,10 @@
 
 #include "JsonMini.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -27,6 +29,8 @@ struct PackedMetric {
     std::string entity;
     bool available{false};
     double value{0};
+    std::int64_t timestamp_ns{0};
+    std::string source;
 };
 
 struct PackedStat {
@@ -51,12 +55,12 @@ struct PackedEvent {
 
 struct PackedStorage {
     std::string id;
-    double read_iops{0};
-    double write_iops{0};
-    double queue_depth{0};
-    double busy_percent{0};
-    double busy_percent_raw{0};
-    double read_latency_ms{0};
+    std::optional<double> read_iops;
+    std::optional<double> write_iops;
+    std::optional<double> queue_depth;
+    std::optional<double> busy_percent;
+    std::optional<double> busy_percent_raw;
+    std::optional<double> read_latency_ms;
 };
 
 struct PackedCorrelation {
@@ -75,8 +79,8 @@ struct PackedCorrelation {
 struct PackedProcess {
     std::int32_t pid{0};
     std::string name;
-    double cpu{0};
-    double memory{0};
+    std::optional<double> cpu;
+    std::optional<double> memory;
 };
 
 struct PackedDiag {
@@ -113,6 +117,8 @@ struct IpcRequest {
     std::vector<PackedStorage> storage;
     std::vector<PackedProcess> processes;
     std::vector<PackedCorrelation> correlations;
+    std::string origin;
+    std::string session;
 };
 
 struct IpcResponse {
@@ -138,5 +144,12 @@ struct IpcResponse {
 
 [[nodiscard]] bool write_frame(int fd, std::string_view payload);
 [[nodiscard]] std::optional<std::string> read_frame(int fd, int timeout_ms, bool* timed_out);
+
+// No host, envio e resposta compartilham o mesmo prazo absoluto.
+using IpcDeadline = std::chrono::steady_clock::time_point;
+[[nodiscard]] bool send_frame_until(int socket, std::string_view payload, IpcDeadline deadline,
+                                    std::stop_token stop, bool* timed_out);
+[[nodiscard]] std::optional<std::string> read_frame_until(int fd, IpcDeadline deadline,
+                                                          std::stop_token stop, bool* timed_out);
 
 } // namespace perflens::scripting

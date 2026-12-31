@@ -22,6 +22,12 @@ ColumnLayout {
         return Format.metricName(id, track ? track.label : "")
     }
 
+    function reading(id, v) {
+        const track = (telemetry.temporalTracks || []).find(t => t.id === id)
+        const unit = track ? track.unit : ""
+        return unit === "B/s" ? Format.rate(v) : Format.measure(v, unit)
+    }
+
     function timeAt(x, width) {
         const t0 = Number(telemetry.temporalStartNs)
         const t1 = Number(telemetry.temporalEndNs)
@@ -80,7 +86,7 @@ ColumnLayout {
 
     Text {
         visible: telemetry.engineDeferred
-        text: qsTr("Análise reduzida")
+        text: qsTr("Análise parcial")
         color: Theme.textSecondary
         font.family: Theme.fontMono
         font.pixelSize: 11
@@ -103,14 +109,7 @@ ColumnLayout {
                     Layout.fillWidth: true
                 }
                 Text {
-                    text: {
-                        const v = telemetry.cursorValues[modelData.id]
-                        if (v === undefined || v === null)
-                            return "—"
-                        if (modelData.unit === "B/s")
-                            return Format.rate(v)
-                        return Format.measure(v, modelData.unit)
-                    }
+                    text: root.reading(modelData.id, telemetry.cursorValues[modelData.id])
                     color: Theme.text
                     font.family: Theme.fontMono
                     font.pixelSize: 11
@@ -121,6 +120,9 @@ ColumnLayout {
                 Layout.preferredHeight: 56
                 values: modelData.values || []
                 timestamps: modelData.times || []
+                domainStart: Number(telemetry.temporalStartNs)
+                domainEnd: Number(telemetry.temporalEndNs)
+                gapNs: modelData.gapNs
                 markers: {
                     const out = []
                     for (const ev of telemetry.temporalEvents || [])
@@ -133,7 +135,7 @@ ColumnLayout {
                 cursorColor: Theme.accent
                 stroke: Theme[modelData.color] || Theme.seriesA
                 axisColor: Theme.axis
-                autoRange: modelData.unit === "B/s"
+                autoRange: modelData.unit !== "%"
                 minimum: 0
                 maximum: 100
                 lineWidth: 1.4
@@ -168,12 +170,12 @@ ColumnLayout {
     Repeater {
         model: telemetry.temporalStats
         Text {
-            visible: modelData.sufficient
-            text: qsTr("%1 · %2 amostras · Média %3 · P50 %4 · P95 %5 · P99 %6")
-                  .arg(root.name(modelData.id)).arg(Format.number(modelData.n, 0))
-                  .arg(Format.number(modelData.mean)).arg(Format.number(modelData.median))
-                  .arg(modelData.p95Valid ? Format.number(modelData.p95) : "—")
-                  .arg(modelData.p99Valid ? Format.number(modelData.p99) : "—")
+            text: qsTr("%1 · %2 amostras · Cobertura %3")
+                  .arg(root.name(modelData.id)).arg(Format.number(modelData.n, 0)).arg(Format.percent(modelData.coverage))
+                  + (modelData.sufficient ? qsTr(" · Média %1 · P50 %2 · P95 %3 · P99 %4")
+                      .arg(root.reading(modelData.id, modelData.mean)).arg(root.reading(modelData.id, modelData.median))
+                      .arg(root.reading(modelData.id, modelData.p95)).arg(root.reading(modelData.id, modelData.p99))
+                      : qsTr(" · Amostras insuficientes"))
             color: Theme.textSecondary
             font.family: Theme.fontMono
             font.pixelSize: 11
@@ -187,13 +189,16 @@ ColumnLayout {
         Text {
             text: root.name(modelData.a) + " × " + root.name(modelData.b) + " · "
                   + (modelData.valid
-                     ? qsTr("r %1 · ρ %2 · Defasagem %3 · %4 pares")
+                     ? qsTr("r %1 · ρ %2 · %3 pares · Cobertura %4")
                        .arg(Format.number(modelData.pearson, 2)).arg(Format.number(modelData.spearman, 2))
-                       .arg(Format.number(modelData.lag, 0)).arg(Format.number(modelData.pairs, 0))
-                     : qsTr("Inconclusivo"))
+                       .arg(Format.number(modelData.pairs, 0)).arg(Format.percent(modelData.coverage))
+                       + (modelData.lagSeconds ? qsTr(" · Defasagem %1").arg(Format.measure(modelData.lagSeconds, "s", 2)) : "")
+                     : (modelData.pairs < 12 ? qsTr("Amostras insuficientes") : qsTr("Inconclusivo")))
             HoverHandler { id: correlationHover }
             ToolTip.visible: correlationHover.hovered
-            ToolTip.text: modelData.valid ? qsTr("Correlação não implica causalidade.") : (modelData.reason || qsTr("Amostras insuficientes."))
+            ToolTip.text: modelData.valid ? qsTr("%1 pares/s · Alinhamento %2\n%3")
+                .arg(Format.number(modelData.frequency, 2)).arg(Format.percent(modelData.alignment)).arg(modelData.limitation)
+                : (modelData.pairs < 12 ? qsTr("Mínimo de 12 pares.") : modelData.reason)
             color: Theme.textSecondary
             font.family: Theme.fontMono
             font.pixelSize: 11
@@ -205,8 +210,13 @@ ColumnLayout {
     Repeater {
         model: telemetry.temporalEvents
         Text {
-            text: (modelData.active ? "● " : "○ ") + (({peak: qsTr("Pico"), drop: qsTr("Queda"), sustained: qsTr("Alteração sustentada")})[modelData.type] || qsTr("Evento")) + " · " + root.name(modelData.metric)
-                  + "  " + Format.number(modelData.observed)
+            text: (({spike: qsTr("Pico"), drop: qsTr("Queda"), sustained_shift: qsTr("Tendência"),
+                    instability: qsTr("Instabilidade"), threshold: qsTr("Limiar"), pressure: qsTr("Pressão"),
+                    baseline_deviation: qsTr("Desvio"), collection_gap: qsTr("Lacuna de coleta")})[modelData.type] || qsTr("Evento"))
+                  + " · " + root.name(modelData.metric) + " · "
+                  + (modelData.insufficient ? qsTr("Inconclusivo") : (modelData.active ? qsTr("Ativo") : qsTr("Encerrado"))
+                     + " · " + (modelData.type === "collection_gap" ? Format.measure(modelData.observed, "ms")
+                                : root.reading(modelData.metric, modelData.observed)))
             color: modelData.active ? Theme.accent : Theme.textSecondary
             font.family: Theme.fontMono
             font.pixelSize: 11

@@ -17,6 +17,7 @@ public:
     void collect_policy(core::TelemetrySnapshot& snapshot);
     void collect_energy(core::TelemetrySnapshot& snapshot);
     void emit_cached_policy(core::TelemetrySnapshot& snapshot);
+    void emit_inventory(core::TelemetrySnapshot& snapshot) const;
 
     [[nodiscard]] int last_read_failures() const noexcept { return read_failures_; }
 
@@ -47,6 +48,9 @@ private:
     };
 
     void discover();
+    void build_topology();
+    void discover_temperatures();
+    void discover_energy();
     void parse_stat(std::vector<LogicalCpu>& logical,
                     CpuTimes& aggregate,
                     bool& aggregate_valid,
@@ -58,7 +62,12 @@ private:
                     const CpuTimes& current,
                     bool previous_valid);
 
-    bool discovered_{false};
+    std::chrono::steady_clock::time_point inventory_ts_{};
+    core::HardwareTopology hardware_;
+    core::HardwareDevice device_;
+    std::size_t core_count_{0};
+    std::unordered_map<std::string, std::string> temperatures_;
+    std::string energy_path_;
     std::string model_;
     CpuTimes previous_total_{};
     bool previous_total_valid_{false};

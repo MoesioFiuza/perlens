@@ -1,12 +1,11 @@
 #include "WorkerHost.hpp"
 
+#include <cerrno>
 #include <chrono>
 #include <csignal>
-#include <cstdlib>
-#include <cstring>
-#include <dirent.h>
 #include <fcntl.h>
-#include <sys/stat.h>
+#include <spawn.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -33,34 +32,28 @@ bool executable_file(const fs::path& path) {
     return ::access(path.c_str(), X_OK) == 0;
 }
 
-void cloexec(int fd) {
-    const int flags = ::fcntl(fd, F_GETFD);
-    if (flags >= 0) {
-        ::fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
-    }
+pid_t wait_child(pid_t pid, int* status, int options) {
+    pid_t result;
+    do {
+        result = ::waitpid(pid, status, options);
+    } while (result < 0 && errno == EINTR);
+    return result;
 }
 
-void close_inherited_fds(int keep0, int keep1) {
-    if (DIR* dir = ::opendir("/proc/self/fd")) {
-        const int dir_fd = ::dirfd(dir);
-        while (dirent* ent = ::readdir(dir)) {
-            if (ent->d_name[0] < '0' || ent->d_name[0] > '9') {
-                continue;
-            }
-            const int fd = std::atoi(ent->d_name);
-            if (fd == keep0 || fd == keep1 || fd == dir_fd || fd < 3) {
-                continue;
-            }
-            ::close(fd);
-        }
-        ::closedir(dir);
-        return;
+// Não execute alocadores nem percorra /proc entre fork e exec num host multithread.
+pid_t spawn_worker(const std::string& binary, int fd) {
+    posix_spawn_file_actions_t actions;
+    if (::posix_spawn_file_actions_init(&actions) != 0) return -1;
+    pid_t pid = -1;
+    char* argv[]{const_cast<char*>(binary.c_str()), nullptr};
+    if (::posix_spawn_file_actions_adddup2(&actions, fd, STDIN_FILENO) == 0
+        && ::posix_spawn_file_actions_adddup2(&actions, fd, STDOUT_FILENO) == 0
+        && ::posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0
+        && ::posix_spawn_file_actions_addclosefrom_np(&actions, 3) == 0) {
+        if (::posix_spawn(&pid, binary.c_str(), &actions, nullptr, argv, environ) != 0) pid = -1;
     }
-    for (int fd = 3; fd < 1024; ++fd) {
-        if (fd != keep0 && fd != keep1) {
-            ::close(fd);
-        }
-    }
+    ::posix_spawn_file_actions_destroy(&actions);
+    return pid;
 }
 
 std::string exit_reason(int status) {
@@ -128,12 +121,11 @@ void WorkerHost::set_binary(std::string path) {
 }
 
 void WorkerHost::terminate() {
-    close_fd(to_worker_);
-    close_fd(from_worker_);
+    close_fd(socket_);
     if (pid_ > 0) {
         ::kill(pid_, SIGKILL);
         int status = 0;
-        ::waitpid(pid_, &status, 0);
+        wait_child(pid_, &status, 0);
         pid_ = -1;
     }
     isolation_ok_ = false;
@@ -142,20 +134,20 @@ void WorkerHost::terminate() {
     }
 }
 
-bool WorkerHost::probe() { return ensure_started(); }
+bool WorkerHost::probe(std::stop_token stop) { return ensure_started(stop); }
 
-bool WorkerHost::ensure_started() {
+bool WorkerHost::ensure_started(std::stop_token stop) {
+    if (stop.stop_requested()) return false;
     if (pid_ > 0) {
         int status = 0;
-        const pid_t r = ::waitpid(pid_, &status, WNOHANG);
+        const pid_t r = wait_child(pid_, &status, WNOHANG);
         if (r == 0) {
             return isolation_ok_;
         }
         pid_ = -1;
         isolation_ok_ = false;
         isolation_detail_ = r > 0 ? exit_reason(status) : "worker encerrado";
-        close_fd(to_worker_);
-        close_fd(from_worker_);
+        close_fd(socket_);
     }
     if (binary_.empty()) {
         isolation_detail_ = "binário perflens-lua-worker ausente";
@@ -167,68 +159,43 @@ bool WorkerHost::ensure_started() {
     }
 
     const auto t0 = std::chrono::steady_clock::now();
-    int in_pipe[2]{-1, -1};
-    int out_pipe[2]{-1, -1};
-#if defined(O_CLOEXEC)
-    if (::pipe2(in_pipe, O_CLOEXEC) != 0 || ::pipe2(out_pipe, O_CLOEXEC) != 0) {
-#else
-    if (::pipe(in_pipe) != 0 || ::pipe(out_pipe) != 0) {
-#endif
-        isolation_detail_ = "falha ao criar pipes";
+    int pair[2]{-1, -1};
+    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0) {
+        isolation_detail_ = "falha ao criar canal de comunicação";
         return false;
     }
-    const pid_t pid = ::fork();
-    if (pid < 0) {
-        isolation_detail_ = "fork recusado";
-        ::close(in_pipe[0]);
-        ::close(in_pipe[1]);
-        ::close(out_pipe[0]);
-        ::close(out_pipe[1]);
+    // Só o lado do host é não bloqueante. O worker continua usando read/write em stdin/stdout.
+    const int flags = ::fcntl(pair[0], F_GETFL);
+    if (flags >= 0 && ::fcntl(pair[0], F_SETFL, flags | O_NONBLOCK) == 0) {
+        pid_ = spawn_worker(binary_, pair[1]);
+    }
+    close_fd(pair[1]);
+    if (pid_ <= 0) {
+        isolation_detail_ = "falha ao iniciar o processo isolado";
+        close_fd(pair[0]);
         return false;
     }
-    if (pid == 0) {
-        ::dup2(in_pipe[0], STDIN_FILENO);
-        ::dup2(out_pipe[1], STDOUT_FILENO);
-        const int nullfd = ::open("/dev/null", O_WRONLY | O_CLOEXEC);
-        if (nullfd >= 0) {
-            ::dup2(nullfd, STDERR_FILENO);
-            if (nullfd > 2) {
-                ::close(nullfd);
-            }
-        }
-        ::close(in_pipe[0]);
-        ::close(in_pipe[1]);
-        ::close(out_pipe[0]);
-        ::close(out_pipe[1]);
-        close_inherited_fds(-1, -1);
-        const char* argv[] = {binary_.c_str(), nullptr};
-        ::execv(binary_.c_str(), const_cast<char**>(argv));
-        _exit(127);
-    }
-    ::close(in_pipe[0]);
-    ::close(out_pipe[1]);
-    cloexec(in_pipe[1]);
-    cloexec(out_pipe[0]);
-    pid_ = pid;
-    to_worker_ = in_pipe[1];
-    from_worker_ = out_pipe[0];
+    socket_ = pair[0];
     bool timed = false;
-    const auto hello = read_frame(from_worker_, kHandshakeTimeoutMs, &timed);
+    const auto deadline = t0 + std::chrono::milliseconds(kHandshakeTimeoutMs);
+    const auto hello = read_frame_until(socket_, deadline, stop, &timed);
     cost_.spawn_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (!hello) {
         int status = 0;
-        const pid_t waited = ::waitpid(pid_, &status, WNOHANG);
+        const pid_t waited = wait_child(pid_, &status, WNOHANG);
         if (waited > 0) {
             isolation_detail_ = exit_reason(status);
             pid_ = -1;
         } else {
-            isolation_detail_ = timed ? "timeout de inicialização" : "worker sem handshake";
+            isolation_detail_ = stop.stop_requested() ? "inicialização cancelada"
+                : timed ? "timeout de inicialização" : "worker sem handshake";
+            if (timed) ++cost_.timeouts;
         }
         terminate();
         return false;
     }
     const auto decoded = decode_response(*hello);
-    if (!decoded) {
+    if (!decoded || decoded->id != "handshake") {
         isolation_detail_ = "handshake JSON inválido (" + std::to_string(hello->size()) + " B)";
         terminate();
         return false;
@@ -244,34 +211,39 @@ bool WorkerHost::ensure_started() {
     return true;
 }
 
-IpcResponse WorkerHost::call(const IpcRequest& req, int timeout_ms) {
+IpcResponse WorkerHost::call(const IpcRequest& req, int timeout_ms, std::stop_token stop) {
     IpcResponse res;
     res.id = req.id;
-    if (!ensure_started() || !isolation_ok_) {
+    if (!ensure_started(stop) || !isolation_ok_) {
+        if (stop.stop_requested()) return res;
         res.error = isolation_detail_.empty() ? "isolamento indisponível" : isolation_detail_;
         ++cost_.failures;
         return res;
     }
     const auto payload = encode_request(req);
-    const auto t0 = std::chrono::steady_clock::now();
-    if (!write_frame(to_worker_, payload)) {
-        res.error = "falha IPC a enviar";
+    if (payload.size() > kMaxMessageBytes || req.code.size() > 128 * 1024) {
+        res.error = "Pedido muito grande. Reduza o script.";
         ++cost_.failures;
-        isolation_detail_ = res.error;
-        terminate();
         return res;
     }
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto deadline = t0 + std::chrono::milliseconds(timeout_ms);
     bool timed = false;
-    const auto raw = read_frame(from_worker_, timeout_ms, &timed);
+    std::optional<std::string> raw;
+    if (send_frame_until(socket_, payload, deadline, stop, &timed)) {
+        raw = read_frame_until(socket_, deadline, stop, &timed);
+    }
     cost_.ipc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (!raw) {
-        if (timed) {
+        if (stop.stop_requested()) {
+            res.error = "execução cancelada";
+        } else if (timed) {
             res.timeout = true;
             res.error = "timeout de execução";
             ++cost_.timeouts;
         } else {
             int status = 0;
-            if (::waitpid(pid_, &status, WNOHANG) > 0) {
+            if (wait_child(pid_, &status, WNOHANG) > 0) {
                 res.error = exit_reason(status);
                 pid_ = -1;
             } else {
@@ -284,7 +256,7 @@ IpcResponse WorkerHost::call(const IpcRequest& req, int timeout_ms) {
         return res;
     }
     auto decoded = decode_response(*raw);
-    if (!decoded || decoded->id != req.id) {
+    if (!decoded || !decoded->isolated || decoded->id != req.id) {
         res.error = "resposta IPC não confiável";
         ++cost_.failures;
         isolation_detail_ = res.error;

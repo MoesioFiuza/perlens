@@ -1,5 +1,6 @@
 #include "CpuCollector.hpp"
 
+#include "collectors/CollectorCache.hpp"
 #include "collectors/SampleFactory.hpp"
 #include "platform/linux/Counters.hpp"
 #include "platform/linux/Parse.hpp"
@@ -97,22 +98,22 @@ void CpuCollector::discover() {
         LogicalCpu cpu;
         cpu.index = index;
         const auto base = "/sys/devices/system/cpu/cpu" + std::to_string(index) + "/topology/";
-        cpu.package = read_int_file(base + "physical_package_id", 0);
-        cpu.die = read_int_file(base + "die_id", 0);
-        cpu.core = read_int_file(base + "core_id", index);
+        cpu.package = read_int_file(base + "physical_package_id", -1);
+        cpu.die = read_int_file(base + "die_id", -1);
+        cpu.core = read_int_file(base + "core_id", -1);
         topology_.push_back(cpu);
     }
-    discovered_ = true;
+    build_topology();
+    discover_temperatures();
+    discover_energy();
 }
 
 void CpuCollector::emit_cached_policy(core::TelemetrySnapshot& snapshot) {
-    for (auto sample : last_policy_) {
-        sample.freshness = core::ObservationFreshness::Reused;
-        snapshot.samples.insert_or_assign(sample.id, std::move(sample));
-    }
+    replay_samples(snapshot, last_policy_);
 }
 
 void CpuCollector::collect_policy(core::TelemetrySnapshot& snapshot) {
+    read_failures_ = 0;
     const auto mono = snapshot.monotonic_ts;
     const auto wall = snapshot.wall_ts;
     last_policy_.clear();
@@ -214,8 +215,10 @@ void CpuCollector::collect_policy(core::TelemetrySnapshot& snapshot) {
     emit_cache(1, "Instruction", "cpu.cache.l1i_bytes");
     emit_cache(2, nullptr, "cpu.cache.l2_bytes");
     emit_cache(3, nullptr, "cpu.cache.l3_bytes");
+}
 
-    bool saw_tctl = false;
+void CpuCollector::discover_temperatures() {
+    temperatures_.clear();
     for (const auto& hw : linuxos::list_directory("/sys/class/hwmon")) {
         const auto base = std::string("/sys/class/hwmon/") + hw + "/";
         const auto name = linuxos::read_file(base + "name", 64);
@@ -227,41 +230,21 @@ void CpuCollector::collect_policy(core::TelemetrySnapshot& snapshot) {
                 continue;
             }
             const auto label = linuxos::read_file(base + file, 64);
-            const auto input_name = file.substr(0, file.find("_label")) + "_input";
-            const auto input = linuxos::read_file(base + input_name, 32);
-            if (!label || !input) {
+            if (!label) {
                 continue;
             }
-            const auto millideg = linuxos::parse_f64(*input);
-            if (!millideg) {
-                continue;
-            }
+            const auto path = base + file.substr(0, file.find("_label")) + "_input";
             const auto tag = std::string(linuxos::trim(*label));
-            const double celsius = *millideg / 1000.0;
             if (tag == "Tctl" || tag == "Tdie") {
-                put(make_sample("cpu.temperature.package", celsius, "°C", "collector.cpu", mono, wall));
-                saw_tctl = true;
+                temperatures_[path] = "cpu.temperature.package";
             } else if (tag.rfind("Tccd", 0) == 0) {
-                std::string id = "cpu.temperature.ccd";
-                if (tag.size() > 4) {
-                    id += ".";
-                    id += tag.substr(4);
-                }
-                put(make_sample(id, celsius, "°C", "collector.cpu", mono, wall));
+                temperatures_[path] = "cpu.temperature.ccd." + tag.substr(4);
             }
         }
     }
-    if (!saw_tctl) {
-        put(make_unavailable("cpu.temperature.package", "°C", "collector.cpu",
-                             "k10temp/coretemp não enumerado", core::MetricStatus::Unavailable, mono, wall));
-    }
 }
 
-void CpuCollector::collect_energy(core::TelemetrySnapshot& snapshot) {
-    const auto mono = snapshot.monotonic_ts;
-    const auto wall = snapshot.wall_ts;
-    const auto put = [&](core::MetricSample sample) { snapshot.samples.insert_or_assign(sample.id, std::move(sample)); };
-
+void CpuCollector::discover_energy() {
     std::string energy_path;
     for (const auto& name : linuxos::list_directory("/sys/class/powercap")) {
         if (name.rfind("intel-rapl:", 0) != 0 && name.rfind("amd-rapl:", 0) != 0) {
@@ -276,12 +259,22 @@ void CpuCollector::collect_energy(core::TelemetrySnapshot& snapshot) {
             break;
         }
     }
-    if (energy_path.empty()) {
+    if (energy_path != energy_path_) {
+        energy_path_ = std::move(energy_path);
+        rapl_valid_ = false;
+    }
+}
+
+void CpuCollector::collect_energy(core::TelemetrySnapshot& snapshot) {
+    const auto mono = snapshot.monotonic_ts;
+    const auto wall = snapshot.wall_ts;
+    const auto put = [&](core::MetricSample sample) { snapshot.samples.insert_or_assign(sample.id, std::move(sample)); };
+    if (energy_path_.empty()) {
         put(make_unavailable("cpu.energy.package_watts", "W", "collector.cpu",
                              "powercap RAPL não enumerado", core::MetricStatus::Unsupported, mono, wall));
         return;
     }
-    const auto text = linuxos::read_file(energy_path, 64);
+    const auto text = linuxos::read_file(energy_path_, 64);
     if (!text) {
         ++read_failures_;
         put(make_unavailable("cpu.energy.package_watts", "W", "collector.cpu",
@@ -291,6 +284,7 @@ void CpuCollector::collect_energy(core::TelemetrySnapshot& snapshot) {
     }
     const auto uj = linuxos::parse_u64(*text);
     if (!uj) {
+        ++read_failures_;
         put(make_unavailable("cpu.energy.package_watts", "W", "collector.cpu", "energy_uj inválido",
                              core::MetricStatus::Error, mono, wall));
         return;
@@ -428,7 +422,7 @@ void CpuCollector::collect(core::TelemetrySnapshot& snapshot) {
     const auto put = [&](core::MetricSample sample) { snapshot.samples.insert_or_assign(sample.id, std::move(sample)); };
     read_failures_ = 0;
 
-    if (!discovered_ || topology_.empty()) {
+    if (inventory_due(inventory_ts_, mono)) {
         discover();
     }
 
@@ -546,70 +540,85 @@ void CpuCollector::collect(core::TelemetrySnapshot& snapshot) {
                              linuxos::to_status(pressure.error()), mono, wall));
     }
 
-    bool saw_tctl = false;
-    for (const auto& hw : linuxos::list_directory("/sys/class/hwmon")) {
-        const auto base = std::string("/sys/class/hwmon/") + hw + "/";
-        const auto name = linuxos::read_file(base + "name", 64);
-        if (!name || linuxos::trim(*name) != "k10temp") {
-            continue;
-        }
-        for (const auto& file : linuxos::list_directory(base.c_str())) {
-            if (file.rfind("temp", 0) != 0 || file.find("_label") == std::string::npos) {
-                continue;
-            }
-            const auto label = linuxos::read_file(base + file, 64);
-            const auto input = linuxos::read_file(base + file.substr(0, file.find("_label")) + "_input", 32);
-            if (!label || !input) {
-                continue;
-            }
-            const auto millideg = linuxos::parse_f64(*input);
-            if (!millideg) {
-                continue;
-            }
-            const auto tag = std::string(linuxos::trim(*label));
-            const double celsius = *millideg / 1000.0;
-            if (tag == "Tctl" || tag == "Tdie") {
-                put(make_sample("cpu.temperature.package", celsius, "°C", "collector.cpu", mono, wall));
-                saw_tctl = true;
-            } else if (tag.rfind("Tccd", 0) == 0) {
-                put(make_sample("cpu.temperature.ccd." + tag.substr(4), celsius, "°C", "collector.cpu",
-                                mono, wall));
-            }
+    for (const auto& [path, id] : temperatures_) {
+        const auto input = linuxos::read_file(path, 32);
+        const auto millideg = input ? linuxos::parse_f64(*input) : std::nullopt;
+        if (millideg) {
+            put(make_sample(id, *millideg / 1000.0, "°C", "collector.cpu", mono, wall));
+        } else {
+            ++read_failures_;
+            put(make_unavailable(id, "°C", "collector.cpu", "Leitura de temperatura indisponível",
+                                 core::MetricStatus::Unavailable, mono, wall));
         }
     }
-    if (!saw_tctl && snapshot.samples.find("cpu.temperature.package") == snapshot.samples.end()) {
+    if (!snapshot.samples.contains("cpu.temperature.package")) {
         put(make_unavailable("cpu.temperature.package", "°C", "collector.cpu",
                              "k10temp/coretemp não enumerado", core::MetricStatus::Unavailable, mono, wall));
     }
 
-    core::HardwareDevice device;
+    emit_inventory(snapshot);
+    put(make_sample("cpu.logical.count", static_cast<double>(logical.size()), "", "collector.cpu", mono, wall));
+    if (core_count_ > 0) {
+        put(make_sample("cpu.core.count", static_cast<double>(core_count_), "", "collector.cpu", mono, wall));
+    } else {
+        put(make_unavailable("cpu.core.count", "", "collector.cpu", "Topologia física incompleta",
+                             core::MetricStatus::Unavailable, mono, wall));
+    }
+}
+
+void CpuCollector::emit_inventory(core::TelemetrySnapshot& snapshot) const {
+    snapshot.devices.push_back(device_);
+    snapshot.topology = hardware_;
+}
+
+void CpuCollector::build_topology() {
+    auto& device = device_;
     device.id = "cpu-package";
     device.kind = "cpu";
     device.name = model_.empty() ? "Processador" : model_;
     device.vendor = model_.find("AMD") != std::string::npos ? "AMD" : "";
     device.driver = "";
-    device.notes = std::to_string(logical.size()) + " CPUs lógicas";
-    snapshot.devices.push_back(std::move(device));
+    device.notes = std::to_string(topology_.size()) + " CPUs lógicas";
+    hardware_.root.id = "machine";
+    hardware_.root.kind = core::TopologyKind::Machine;
+    hardware_.root.label = "Máquina";
+    hardware_.root.children.clear();
+    core_count_ = 0;
 
-    std::unordered_map<int, core::TopologyNode*> packages;
-    snapshot.topology.root.id = "machine";
-    snapshot.topology.root.kind = core::TopologyKind::Machine;
-    snapshot.topology.root.label = "Máquina";
-    snapshot.topology.root.children.clear();
-
-    std::map<int, std::map<int, std::vector<LogicalCpu>>> grouped;
-    for (const auto& cpu : logical) {
-        grouped[cpu.package][cpu.core].push_back(cpu);
+    // A core ID may recur on another die of the same package.
+    using CoreKey = std::pair<int, int>;
+    std::map<int, std::map<CoreKey, std::vector<LogicalCpu>>> grouped;
+    bool complete = true;
+    for (const auto& cpu : topology_) {
+        if (cpu.package < 0 || cpu.core < 0) {
+            complete = false;
+            continue; // Retain logical measurements without inventing a physical core.
+        }
+        grouped[cpu.package][{cpu.die, cpu.core}].push_back(cpu);
     }
     for (auto& [pkg, cores] : grouped) {
+        core_count_ += cores.size();
         core::TopologyNode package;
         package.id = "package-" + std::to_string(pkg);
         package.kind = core::TopologyKind::Package;
         package.label = "Pacote " + std::to_string(pkg);
         package.logical_index = pkg;
-        for (auto& [core_id, threads] : cores) {
+        for (const auto& [key, threads] : cores) {
+            const auto [die_id, core_id] = key;
+            auto* parent = &package;
+            if (die_id >= 0) {
+                if (package.children.empty() || package.children.back().kind != core::TopologyKind::Die
+                    || package.children.back().logical_index != die_id) {
+                    auto& die = package.children.emplace_back();
+                    die.id = package.id + "-die-" + std::to_string(die_id);
+                    die.kind = core::TopologyKind::Die;
+                    die.label = "Die " + std::to_string(die_id);
+                    die.logical_index = die_id;
+                }
+                parent = &package.children.back();
+            }
             core::TopologyNode core;
-            core.id = "core-" + std::to_string(pkg) + "-" + std::to_string(core_id);
+            core.id = parent->id + "-core-" + std::to_string(core_id);
             core.kind = core::TopologyKind::Core;
             core.label = "Núcleo " + std::to_string(core_id);
             core.logical_index = core_id;
@@ -621,20 +630,11 @@ void CpuCollector::collect(core::TelemetrySnapshot& snapshot) {
                 t.logical_index = thread.index;
                 core.children.push_back(std::move(t));
             }
-            package.children.push_back(std::move(core));
+            parent->children.push_back(std::move(core));
         }
-        snapshot.topology.root.children.push_back(std::move(package));
+        hardware_.root.children.push_back(std::move(package));
     }
-
-    put(make_sample("cpu.logical.count", static_cast<double>(logical.size()), "", "collector.cpu", mono, wall));
-    put(make_sample("cpu.core.count", static_cast<double>([&] {
-                        std::size_t n = 0;
-                        for (const auto& pkg : grouped) {
-                            n += pkg.second.size();
-                        }
-                        return n;
-                    }()),
-                    "", "collector.cpu", mono, wall));
+    if (!complete) core_count_ = 0;
 }
 
 } // namespace perflens::collectors
