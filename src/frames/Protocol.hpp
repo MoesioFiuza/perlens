@@ -42,4 +42,20 @@ inline std::uint64_t monotonic_ns() noexcept {
     if (::clock_gettime(CLOCK_MONOTONIC, &t) != 0) return 0;
     return std::uint64_t(t.tv_sec) * 1'000'000'000 + std::uint64_t(t.tv_nsec);
 }
+
+inline constexpr std::int32_t vk_success = 0;
+inline constexpr std::int32_t vk_suboptimal = 1'000'001'003; // VK_SUBOPTIMAL_KHR
+
+inline bool present_result_ok(std::int32_t result) noexcept {
+    return result == vk_success || result == vk_suboptimal;
+}
+
+inline bool present_target_known(const Present& p, unsigned i) noexcept {
+    if (i >= p.target_count || (p.flags & truncated)) return false;
+    return (p.flags & individual_results) || p.target_count == 1 || p.result == vk_success;
+}
+
+inline bool present_target_valid(const Present& p, unsigned i) noexcept {
+    return present_target_known(p, i) && present_result_ok(p.targets[i].result);
+}
 }

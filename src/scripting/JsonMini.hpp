@@ -56,6 +56,46 @@ inline void json_skip(std::string_view& in) {
 
 inline bool json_parse(std::string_view& in, Json& out);
 
+inline void json_utf8(std::string& out, unsigned cp) {
+    if (cp < 0x80) {
+        out += static_cast<char>(cp);
+    } else if (cp < 0x800) {
+        out += static_cast<char>(0xC0 | (cp >> 6));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        out += static_cast<char>(0xE0 | (cp >> 12));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else {
+        out += static_cast<char>(0xF0 | (cp >> 18));
+        out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    }
+}
+
+inline bool json_hex4(std::string_view& in, unsigned& code) {
+    if (in.size() < 4) {
+        return false;
+    }
+    code = 0;
+    for (int i = 0; i < 4; ++i) {
+        const auto h = static_cast<unsigned char>(in[static_cast<std::size_t>(i)]);
+        code <<= 4;
+        if (h >= '0' && h <= '9') {
+            code += static_cast<unsigned>(h - '0');
+        } else if (h >= 'a' && h <= 'f') {
+            code += static_cast<unsigned>(h - 'a' + 10);
+        } else if (h >= 'A' && h <= 'F') {
+            code += static_cast<unsigned>(h - 'A' + 10);
+        } else {
+            return false;
+        }
+    }
+    in.remove_prefix(4);
+    return true;
+}
+
 inline bool json_parse_string(std::string_view& in, std::string& out) {
     if (in.empty() || in.front() != '"') {
         return false;
@@ -77,6 +117,25 @@ inline bool json_parse_string(std::string_view& in, std::string& out) {
                 out += '\t';
             } else if (e == 'r') {
                 out += '\r';
+            } else if (e == 'u') {
+                unsigned code = 0;
+                if (!json_hex4(in, code)) {
+                    return false;
+                }
+                if (code >= 0xD800 && code <= 0xDBFF) {
+                    if (in.size() < 6 || in[0] != '\\' || in[1] != 'u') {
+                        return false;
+                    }
+                    in.remove_prefix(2);
+                    unsigned low = 0;
+                    if (!json_hex4(in, low) || low < 0xDC00 || low > 0xDFFF) {
+                        return false;
+                    }
+                    code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                } else if (code >= 0xDC00 && code <= 0xDFFF) {
+                    return false;
+                }
+                json_utf8(out, code);
             } else {
                 out += e;
             }
@@ -203,6 +262,14 @@ inline bool json_parse(std::string_view& in, Json& out) {
     out.type = Json::Type::Number;
     out.n = v;
     return true;
+}
+
+inline bool json_document(std::string_view in, Json& out) {
+    if (!json_parse(in, out)) {
+        return false;
+    }
+    json_skip(in);
+    return in.empty();
 }
 
 inline std::string json_escape(std::string_view in) {

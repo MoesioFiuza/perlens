@@ -485,6 +485,10 @@ Item {
                                     text: qsTr("Frame Trace"); compact: true; enabled: !!root.detail.frames
                                     onActivated: { frameTrace.setSource(root.detail.id); session.setOverlay("frames") }
                                 }
+                                GeometricButton {
+                                    text: qsTr("Associar"); compact: true; enabled: !!root.detail.canEdit
+                                    onActivated: root.openAssociate([root.detail.id])
+                                }
                             }
                             CollapsibleSection {
                                 title: qsTr("Mais ações")
@@ -493,7 +497,6 @@ Item {
                                     Layout.preferredHeight: implicitHeight
                                     spacing: Theme.space8
                                     GeometricButton { text: qsTr("Editar"); compact: true; enabled: !!root.detail.canEdit; onActivated: root.mode = "edit" }
-                                    GeometricButton { text: qsTr("Associar"); compact: true; enabled: !!root.detail.canEdit; onActivated: root.openAssociate([root.detail.id]) }
                                     GeometricButton { text: qsTr("Exportar"); compact: true; onActivated: exportDialog.open() }
                                     GeometricButton { text: I18n.remove; compact: true; enabled: !!root.detail.canDelete; onActivated: root.mode = "delete" }
                                 }

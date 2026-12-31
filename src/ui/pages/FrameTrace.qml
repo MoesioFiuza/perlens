@@ -120,11 +120,19 @@ FocusScope {
     }
     function chartTitle(id) {
         return ({"frametime.ms": qsTr("Frametime"), "gpu.utilization": qsTr("GPU"),
-                 "cpu.utilization": qsTr("CPU"), "cpu.frequency": qsTr("Frequência"),
+                 "cpu.utilization": qsTr("CPU"), "cpu.frequency": qsTr("Frequência da CPU"),
+                 "gpu.clock.sclk": qsTr("Frequência da GPU"),
                  "memory.used_ratio": qsTr("RAM"), "vram.used_ratio": qsTr("VRAM"),
-                 "storage.read_bytes_per_s": qsTr("Armazenamento"),
+                 "memory.used_bytes": qsTr("RAM usada"), "vram.used_bytes": qsTr("VRAM usada"),
+                 "storage.read_bytes_per_s": qsTr("Leitura"), "storage.write_bytes_per_s": qsTr("Escrita"),
                  "cpu.pressure.some.avg10": qsTr("PSI CPU"),
-                 "gpu.temperature": qsTr("Temperatura")})[id] || Format.metricName(id)
+                 "memory.pressure.some.avg10": qsTr("PSI memória"),
+                 "storage.pressure.some.avg10": qsTr("PSI armazenamento"),
+                 "gpu.temperature": qsTr("Temperatura da GPU"),
+                 "cpu.temperature.package": qsTr("Temperatura da CPU"),
+                 "gpu.power": qsTr("Potência da GPU"),
+                 "cpu.energy.package_watts": qsTr("Potência da CPU"),
+                 "gtt.used_ratio": qsTr("GTT")})[id] || Format.metricName(id)
     }
     onWindowVisibleChanged: frameTrace.setActive(windowVisible)
     Component.onCompleted: {
@@ -689,6 +697,21 @@ FocusScope {
                     Item { Layout.fillWidth: true }
                     GeometricButton { compact: true; text: qsTr("Fechar"); onActivated: frameTrace.closeInvestigation() }
                 }
+                Flow {
+                    Layout.fillWidth: true
+                    spacing: Theme.space8
+                    Repeater {
+                        model: investigation.series || []
+                        GeometricButton {
+                            required property var modelData
+                            compact: true
+                            text: root.chartTitle(modelData)
+                            checked: !(investigation.visible || []).length
+                                     || (investigation.visible || []).indexOf(modelData) >= 0
+                            onActivated: frameTrace.toggleInvestigationSeries(modelData)
+                        }
+                    }
+                }
                 Mono {
                     visible: investigation.preliminary === true
                     Layout.fillWidth: true
@@ -940,6 +963,9 @@ FocusScope {
                     + "\n" + qsTr("%1 recebidas · %2 persistidas · %3 rejeitadas · %4 excluídas")
                     .arg(Format.number(view.received, 0)).arg(Format.number(view.persisted, 0))
                     .arg(Format.number(view.invalid, 0)).arg(Format.number(view.excluded, 0))
+                    + "\n" + qsTr("%1 datagramas · %2 credenciais · %3 identidade · %4 protocolo")
+                    .arg(Format.number(view.datagrams, 0)).arg(Format.number(view.badCred, 0))
+                    .arg(Format.number(view.identityMismatch, 0)).arg(Format.number(view.protocolError, 0))
             }
             Mono {
                 visible: root.details && !!view.writer
@@ -993,11 +1019,7 @@ FocusScope {
             onClicked: menu.open()
         }
         ToolTip.visible: pickHover.containsMouse && !!root.currentStream.identity
-        ToolTip.text: (root.currentStream.summary ? root.currentStream.summary + "\n" : "")
-            + qsTr("Stream %1 · início %2 · instância %3")
-            .arg(root.currentStream.identity || "—")
-            .arg(root.currentStream.startTime === undefined ? "—" : root.currentStream.startTime)
-            .arg(root.currentStream.instance === undefined ? "—" : root.currentStream.instance)
+        ToolTip.text: (root.currentStream.summary || root.currentStream.identity || "")
         Popup {
             id: menu
             y: pick.height + 4

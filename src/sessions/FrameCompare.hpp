@@ -54,6 +54,9 @@ struct FrameStreamInfo {
     std::int64_t last_ns{0};
     std::int64_t last_cursor{0};
     std::string identity;
+    std::string comm;
+    std::string declared_app;
+    std::vector<std::uint64_t> targets;
 };
 
 struct MetricPair {
@@ -103,6 +106,10 @@ struct PowerAccount {
 struct ComparePoint {
     std::int64_t time_ns{};
     std::optional<double> value;
+    std::optional<double> lo;
+    std::optional<double> hi;
+    std::optional<double> min;
+    std::optional<double> max;
 };
 
 struct FrameDistribution {

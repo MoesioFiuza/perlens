@@ -8,7 +8,7 @@
 
 namespace perflens::apps {
 
-enum class Origin { Steam, Native };
+enum class Origin { Steam, Native, Epic };
 // Game: sem indício de componente. Runtime: ferramenta de compatibilidade
 // (declara toolmanifest.vdf). Component: redistribuível ou dados de suporte.
 enum class Kind { Game, Runtime, Component };
@@ -30,6 +30,20 @@ struct Application {
     bool gamemode{false};
     std::uint32_t steam_appid{0};
     std::string native_path;
+    std::string store;
+    std::string launcher;
+    std::string runtime;
+    std::string wrapper;
+};
+
+struct HeroicIntegration {
+    std::string prefix;
+    std::string wrapper;
+    std::string layer_dir;
+    std::string version;
+    bool present{false};
+    bool current{false};
+    std::string detail;
 };
 
 struct LaunchPlan {
@@ -41,6 +55,12 @@ struct LaunchPlan {
 
 [[nodiscard]] std::vector<std::string> steam_roots();
 [[nodiscard]] std::vector<Application> discover_steam();
+[[nodiscard]] std::vector<Application> discover_heroic();
+[[nodiscard]] std::string heroic_integration_prefix();
+[[nodiscard]] HeroicIntegration inspect_heroic_integration(std::string_view expected_version = {});
+bool install_heroic_integration(std::string_view source_wrapper, std::string_view source_layer_dir,
+                                std::string_view version, std::string& error);
+bool remove_heroic_integration(std::string& error);
 struct Artwork {
     std::string cover;
     std::string header;

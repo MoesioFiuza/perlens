@@ -344,9 +344,6 @@ perflens::scripting::IpcRequest ScriptStudioController::packRequest(const QStrin
     if (telemetry_ && telemetry_->demonstration() && src == QLatin1String("live")) {
         src = QStringLiteral("demo");
     }
-    if ((src == QLatin1String("session") || src == QLatin1String("window")) && src == QLatin1String("live")) {
-        src = QStringLiteral("session");
-    }
     req.source = src.toStdString();
 
     if (src == QLatin1String("session") || src == QLatin1String("window")) {
@@ -483,7 +480,8 @@ perflens::scripting::IpcRequest ScriptStudioController::packRequest(const QStrin
     return req;
 }
 
-void ScriptStudioController::applyResponse(const perflens::scripting::IpcResponse& res, const QString& op) {
+void ScriptStudioController::applyResponse(const perflens::scripting::IpcResponse& res, const QString& op,
+                                           const QString& executedCode) {
     if (res.timeout) {
         log(QStringLiteral("timeout"), tr("timeout"));
         ++consecutive_fail_;
@@ -549,10 +547,21 @@ void ScriptStudioController::applyResponse(const perflens::scripting::IpcRespons
         row.insert(QStringLiteral("evidence"), ev);
         custom_diags_.push_back(row);
     }
-    if (persist_derived_ && sessions_ && op != QLatin1String("validate") && !derived_.isEmpty()) {
+    const auto live = data_source_ == QLatin1String("live") || data_source_ == QLatin1String("demo");
+    if (persist_derived_ && sessions_ && live && op != QLatin1String("validate") && !derived_.isEmpty()) {
         const auto hash = QString::fromLatin1(
-            QCryptographicHash::hash(source_.toUtf8(), QCryptographicHash::Sha256).toHex().left(16));
-        sessions_->persistDerived(derived_, current_id_, hash);
+            QCryptographicHash::hash(executedCode.toUtf8(), QCryptographicHash::Sha256).toHex().left(16));
+        QVariantList payload;
+        const auto when = QDateTime::currentMSecsSinceEpoch();
+        for (const auto& row : derived_) {
+            auto m = row.toMap();
+            m.insert(QStringLiteral("origin"), data_source_);
+            m.insert(QStringLiteral("session"), QString::fromStdString(sessions_->recorder()->current().id));
+            m.insert(QStringLiteral("at"), when);
+            m.insert(QStringLiteral("op"), op);
+            payload.push_back(m);
+        }
+        sessions_->persistDerived(payload, current_id_, hash);
     }
     updateRuntime();
     emit resultsChanged();
@@ -567,7 +576,7 @@ void ScriptStudioController::validate() {
     auto req = packRequest(QStringLiteral("validate"));
     auto res = host_.call(req, perflens::scripting::WorkerHost::kEvalTimeoutMs);
     eval_busy_ = false;
-    applyResponse(res, QStringLiteral("validate"));
+    applyResponse(res, QStringLiteral("validate"), QString::fromStdString(req.code));
 }
 
 void ScriptStudioController::runManual() {
@@ -579,7 +588,7 @@ void ScriptStudioController::runManual() {
     auto req = packRequest(QStringLiteral("eval"));
     auto res = host_.call(req, perflens::scripting::WorkerHost::kEvalTimeoutMs);
     eval_busy_ = false;
-    applyResponse(res, QStringLiteral("eval"));
+    applyResponse(res, QStringLiteral("eval"), QString::fromStdString(req.code));
 }
 
 void ScriptStudioController::runHistorical() {
@@ -617,7 +626,7 @@ void ScriptStudioController::tickPeriodic() {
     eval_busy_ = false;
     const auto keep = current_id_;
     current_id_ = QString::fromStdString(id);
-    applyResponse(res, QStringLiteral("periodic"));
+    applyResponse(res, QStringLiteral("periodic"), QString::fromStdString(req.code));
     current_id_ = keep;
 }
 

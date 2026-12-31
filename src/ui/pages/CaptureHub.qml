@@ -13,6 +13,7 @@ Item {
     readonly property var app: captureHub.selected
     readonly property bool hasApp: !!app.id
     readonly property bool narrow: width < 900
+    property bool setupOpen: false
     // Sessões gravadas da aplicação selecionada, pela mesma identidade persistente.
     readonly property int history: {
         sessionLibrary.sessionCount
@@ -76,6 +77,30 @@ Item {
         Layout.fillWidth: true
         implicitHeight: Theme.hairline
         color: Theme.structure
+    }
+
+    component Fact: RowLayout {
+        id: fact
+        property string label: ""
+        property string value: ""
+        property bool show: true
+        visible: fact.show && root.hasApp
+        Layout.fillWidth: true
+        spacing: Theme.space12
+        Label {
+            text: fact.label
+            Layout.preferredWidth: 148
+            Layout.fillWidth: false
+            Layout.alignment: Qt.AlignTop
+        }
+        Text {
+            text: fact.value.length ? fact.value : "—"
+            color: Theme.text
+            font.family: Theme.fontMono
+            font.pixelSize: 13
+            wrapMode: Text.Wrap
+            Layout.fillWidth: true
+        }
     }
 
     Rectangle {
@@ -162,7 +187,7 @@ Item {
                     readonly property int columns: Math.max(1, Math.floor(usable / 196))
                     readonly property int coverWidth: cellWidth - 36
                     cellWidth: Math.min(260, Math.floor(usable / columns))
-                    cellHeight: Math.round(coverWidth * 1.5) + 110
+                    cellHeight: Math.round(coverWidth * 1.5) + 130
                     model: captureHub.applications
                     boundsBehavior: Flickable.StopAtBounds
                     cacheBuffer: cellHeight
@@ -214,25 +239,21 @@ Item {
 
                                 Image {
                                     id: art
-                                    width: parent.width
-                                    height: cell.modelData.portrait ? parent.height : Math.round(width * 215 / 460)
+                                    anchors.fill: parent
                                     source: cell.modelData.artwork
-                                    fillMode: Image.PreserveAspectCrop
+                                    fillMode: implicitHeight > implicitWidth ? Image.PreserveAspectCrop
+                                                                            : Image.PreserveAspectFit
                                     asynchronous: true
-                                    sourceSize.width: 320
+                                    sourceSize.width: 480
                                     sourceSize.height: 480
                                     visible: status === Image.Ready
                                     onStatusChanged: if (status === Image.Error)
                                         console.warn("Capture Hub: artwork ilegível", source)
                                 }
 
-                                // Fallback intencional: diagonais e nome legível.
                                 Item {
-                                    visible: !(art.visible && cell.modelData.portrait)
-                                    anchors.left: parent.left
-                                    anchors.right: parent.right
-                                    anchors.bottom: parent.bottom
-                                    anchors.top: art.visible ? art.bottom : parent.top
+                                    visible: art.status !== Image.Ready
+                                    anchors.fill: parent
                                     ShapeFrame {
                                         anchors.fill: parent
                                         anchors.margins: Theme.space8
@@ -247,21 +268,6 @@ Item {
                                         width: 20
                                         height: 3
                                         color: Theme.accent
-                                    }
-                                    Text {
-                                        anchors.fill: parent
-                                        anchors.margins: Theme.space16
-                                        anchors.topMargin: Theme.space24 + 4
-                                        text: cell.modelData.name
-                                        color: Theme.text
-                                        font.family: Theme.fontDisplay
-                                        font.pixelSize: 24
-                                        fontSizeMode: Text.Fit
-                                        minimumPixelSize: 16
-                                        font.capitalization: Font.AllUppercase
-                                        wrapMode: Text.Wrap
-                                        elide: Text.ElideRight
-                                        lineHeight: 0.95
                                     }
                                 }
                             }
@@ -283,12 +289,23 @@ Item {
                                 elide: Text.ElideRight
                             }
                             Text {
+                                id: storeLine
                                 anchors.top: title.bottom
                                 anchors.topMargin: Theme.space4
                                 width: parent.width - (cell.chosen ? 28 : 0)
                                 height: 16
-                                text: cell.modelData.origin + " · "
-                                      + (cell.modelData.component ? cell.modelData.kind : cell.modelData.state)
+                                text: cell.modelData.origin
+                                color: Theme.textSecondary
+                                font.family: Theme.fontMono
+                                font.pixelSize: Theme.meta
+                                elide: Text.ElideRight
+                            }
+                            Text {
+                                anchors.top: storeLine.bottom
+                                anchors.topMargin: 2
+                                width: parent.width - (cell.chosen ? 28 : 0)
+                                height: 16
+                                text: cell.modelData.component ? cell.modelData.kind : cell.modelData.state
                                 color: Theme.textSecondary
                                 font.family: Theme.fontMono
                                 font.pixelSize: Theme.meta
@@ -381,23 +398,6 @@ Item {
                         width: scroll.width - (scroll.contentHeight > scroll.height ? Theme.space12 : 0)
                         spacing: Theme.space8
 
-                        Rectangle {
-                            visible: root.hasApp && banner.status === Image.Ready
-                            Layout.fillWidth: true
-                            Layout.preferredHeight: Math.round(width * 215 / 460)
-                            color: Theme.background
-                            clip: true
-                            Image {
-                                id: banner
-                                anchors.fill: parent
-                                source: root.app.header || ""
-                                fillMode: Image.PreserveAspectCrop
-                                asynchronous: true
-                                sourceSize.width: 460
-                                sourceSize.height: 215
-                            }
-                        }
-
                         Text {
                             text: root.hasApp ? root.app.name : qsTr("Selecione uma aplicação")
                             color: Theme.text
@@ -409,52 +409,80 @@ Item {
                         }
                         Text {
                             visible: root.hasApp
-                            text: (root.app.origin || "") + " · " + (root.app.kind || "")
+                            text: {
+                                if (root.app.originKind === "epic")
+                                    return [root.app.store, root.app.launcher].filter(function (p) { return !!p }).join(" · ")
+                                return root.app.origin || ""
+                            }
                             color: Theme.textSecondary
                             font.family: Theme.fontMono
                             font.pixelSize: Theme.meta
                             wrapMode: Text.Wrap
                             Layout.fillWidth: true
                         }
-
-                        RowLayout {
-                            visible: root.history > 0
+                        Text {
+                            visible: root.hasApp
+                            text: root.app.originKind === "epic" ? (root.app.capture || qsTr("Não configurado")) : (root.app.state || "")
+                            color: root.app.originKind === "epic" && root.app.capture === "Ao vivo" ? Theme.accent : Theme.text
+                            font.family: Theme.fontMono
+                            font.pixelSize: 13
                             Layout.fillWidth: true
-                            spacing: Theme.space12
-                            Label {
-                                text: root.history === 1 ? qsTr("1 sessão gravada")
-                                                         : qsTr("%1 sessões gravadas").arg(root.history)
-                            }
-                            GeometricButton {
-                                text: qsTr("Histórico")
-                                compact: true
-                                Accessible.description: qsTr("Abre as sessões desta aplicação na Session Library")
-                                onActivated: {
-                                    sessionLibrary.showApplication(root.app.id)
-                                    session.setOverlay("library")
-                                }
-                            }
                         }
 
                         Rule { visible: root.hasApp; Layout.topMargin: Theme.space4 }
 
-                        RowLayout {
-                            visible: root.hasApp
-                            Layout.fillWidth: true
-                            spacing: Theme.space12
-                            Label { text: qsTr("Perfil de coleta") }
-                            Text {
-                                text: settings.graphicProfile ? qsTr("Gráfico") : qsTr("Padrão")
-                                color: Theme.text
-                                font.family: Theme.fontMono
-                                font.pixelSize: 13
-                            }
+                        Fact {
+                            show: root.app.originKind === "epic" && captureHub.heroic.supported
+                            label: qsTr("Integração Heroic")
+                            value: captureHub.heroic.current ? qsTr("Pronta")
+                                   : captureHub.heroic.present ? qsTr("Desatualizada")
+                                   : qsTr("Pendente")
                         }
                         RowLayout {
-                            visible: root.hasApp
+                            visible: root.hasApp && root.app.originKind === "epic" && captureHub.heroic.supported
+                            Layout.fillWidth: true
+                            spacing: Theme.space8
+                            Item { Layout.preferredWidth: 148 }
+                            GeometricButton {
+                                visible: !captureHub.heroic.present
+                                text: qsTr("Instalar")
+                                compact: true
+                                onActivated: captureHub.installHeroic()
+                            }
+                            GeometricButton {
+                                visible: captureHub.heroic.present && !captureHub.heroic.current
+                                text: qsTr("Atualizar")
+                                compact: true
+                                onActivated: captureHub.installHeroic()
+                            }
+                            GeometricButton {
+                                visible: captureHub.heroic.present
+                                text: qsTr("Remover")
+                                compact: true
+                                onActivated: captureHub.removeHeroic()
+                            }
+                            Item { Layout.fillWidth: true }
+                        }
+
+                        Fact {
+                            show: root.app.originKind === "epic" && !!root.app.runtime
+                            label: qsTr("Runtime")
+                            value: root.app.runtime || ""
+                        }
+                        Fact {
+                            show: root.app.originKind === "epic"
+                            label: qsTr("GameMode")
+                            value: root.app.gamemode ? qsTr("Configurado") : "—"
+                        }
+                        RowLayout {
+                            visible: root.hasApp && root.app.originKind !== "epic"
                             Layout.fillWidth: true
                             spacing: Theme.space12
-                            Label { text: qsTr("GameMode") }
+                            Label {
+                                text: qsTr("GameMode")
+                                Layout.preferredWidth: 148
+                                Layout.fillWidth: false
+                            }
                             GeometricButton {
                                 text: root.app.gamemode ? qsTr("Incluído") : qsTr("Não incluído")
                                 compact: true
@@ -462,101 +490,22 @@ Item {
                                 Layout.preferredWidth: 168
                                 onActivated: captureHub.setGamemode(!root.app.gamemode)
                             }
-                        }
-
-                        Label {
-                            visible: root.hasApp
-                            text: qsTr("Opções de inicialização")
-                            Layout.topMargin: Theme.space4
-                        }
-                        Field {
-                            id: options
-                            visible: root.hasApp
-                            Layout.fillWidth: true
-                            mono: true
-                            placeholder: qsTr("Nenhuma")
-                            onCommitted: captureHub.setLaunchOptions(text)
-                        }
-                        Text {
-                            visible: root.hasApp && !!root.app.warning
-                            text: root.app.warning || ""
-                            color: Theme.warning
-                            font.family: Theme.fontUi
-                            font.pixelSize: 13
-                            wrapMode: Text.Wrap
-                            Layout.fillWidth: true
-                        }
-
-                        Label {
-                            visible: root.hasApp
-                            text: qsTr("Comando permanente")
-                            Layout.topMargin: Theme.space4
-                        }
-                        Item {
-                            visible: root.hasApp
-                            Layout.fillWidth: true
-                            implicitHeight: command.contentHeight + Theme.space12 * 2
-                            ShapeFrame {
-                                anchors.fill: parent
-                                cut: 8
-                                fill: Theme.background
-                                stroke: Theme.structure
-                            }
-                            TextEdit {
-                                id: command
-                                x: Theme.space12
-                                y: Theme.space12
-                                width: parent.width - Theme.space12 * 2
-                                text: root.app.command || ""
-                                readOnly: true
-                                selectByMouse: true
-                                color: Theme.text
-                                selectionColor: Theme.accent
-                                selectedTextColor: Theme.surface
-                                wrapMode: TextEdit.WrapAnywhere
-                                font.family: Theme.fontMono
-                                font.pixelSize: 13
-                                Accessible.name: qsTr("Comando permanente")
-                            }
-                        }
-                        RowLayout {
-                            visible: root.hasApp
-                            Layout.fillWidth: true
-                            spacing: Theme.space8
-                            GeometricButton {
-                                text: captureHub.copied || qsTr("Copiar comando")
-                                checked: !!captureHub.copied
-                                Layout.preferredWidth: 184
-                                onActivated: captureHub.copyCommand()
-                            }
-                            GeometricButton {
-                                text: qsTr("Frame Trace")
-                                onActivated: session.setOverlay("frames")
-                            }
                             Item { Layout.fillWidth: true }
                         }
-                        Text {
-                            visible: root.hasApp
-                            text: root.app.origin === "Steam"
-                                  ? qsTr("Steam › Propriedades › Opções de inicialização.")
-                                  : qsTr("Execute no terminal.")
-                            color: Theme.textSecondary
-                            font.family: Theme.fontUi
-                            font.pixelSize: 13
-                            wrapMode: Text.Wrap
-                            Layout.fillWidth: true
+                        Fact {
+                            show: root.app.originKind === "epic"
+                            label: qsTr("Wrapper")
+                            value: root.app.wrapperLabel || ""
                         }
-                        Text {
-                            visible: !captureHub.launcherStable
-                            text: qsTr("Launcher local. O comando pode mudar.")
-                            color: Theme.warning
-                            font.family: Theme.fontUi
-                            font.pixelSize: 13
-                            wrapMode: Text.Wrap
-                            Layout.fillWidth: true
+                        Fact {
+                            label: qsTr("Perfil de coleta")
+                            value: settings.graphicProfile ? qsTr("Gráfico") : qsTr("Padrão")
                         }
-
-                        Rule { Layout.topMargin: Theme.space8 }
+                        Fact {
+                            show: root.history > 0
+                            label: qsTr("Sessões")
+                            value: root.history === 1 ? qsTr("1 gravada") : qsTr("%1 gravadas").arg(root.history)
+                        }
 
                         RowLayout {
                             Layout.fillWidth: true
@@ -579,6 +528,180 @@ Item {
                                 ToolTip.text: qsTr("O receptor não iniciou. Consulte o log.")
                             }
                         }
+
+                        RowLayout {
+                            visible: root.hasApp
+                            Layout.fillWidth: true
+                            spacing: Theme.space8
+                            GeometricButton {
+                                text: qsTr("Inicialização")
+                                compact: true
+                                checked: root.setupOpen
+                                onActivated: root.setupOpen = !root.setupOpen
+                            }
+                            GeometricButton {
+                                visible: root.history > 0
+                                text: qsTr("Histórico")
+                                compact: true
+                                Accessible.description: qsTr("Sessões desta aplicação")
+                                onActivated: {
+                                    sessionLibrary.showApplication(root.app.id)
+                                    session.setOverlay("library")
+                                }
+                            }
+                            GeometricButton {
+                                text: qsTr("Frame Trace")
+                                compact: true
+                                onActivated: session.setOverlay("frames")
+                            }
+                            Item { Layout.fillWidth: true }
+                        }
+
+                        ColumnLayout {
+                            visible: root.hasApp && root.setupOpen
+                            Layout.fillWidth: true
+                            spacing: Theme.space8
+
+                            Label { text: qsTr("Inicialização") }
+
+                            Label {
+                                visible: root.app.originKind !== "epic"
+                                text: qsTr("Opções de inicialização")
+                            }
+                            Field {
+                                id: options
+                                visible: root.app.originKind !== "epic"
+                                Layout.fillWidth: true
+                                mono: true
+                                placeholder: qsTr("Nenhuma")
+                                onCommitted: captureHub.setLaunchOptions(text)
+                            }
+
+                            Text {
+                                visible: !!root.app.warning
+                                text: root.app.warning || ""
+                                color: Theme.warning
+                                font.family: Theme.fontUi
+                                font.pixelSize: 13
+                                wrapMode: Text.Wrap
+                                Layout.fillWidth: true
+                            }
+
+                            Label {
+                                visible: root.app.originKind === "epic"
+                                text: qsTr("Ambiente")
+                            }
+                            Text {
+                                visible: root.app.originKind === "epic"
+                                text: root.app.envId || ""
+                                color: Theme.text
+                                font.family: Theme.fontMono
+                                font.pixelSize: 13
+                                wrapMode: Text.WrapAnywhere
+                                Layout.fillWidth: true
+                            }
+                            Label {
+                                visible: root.app.originKind === "epic"
+                                text: qsTr("Wrapper extra")
+                            }
+                            Text {
+                                visible: root.app.originKind === "epic"
+                                text: root.app.heroicRun || "—"
+                                color: Theme.text
+                                font.family: Theme.fontMono
+                                font.pixelSize: 13
+                                wrapMode: Text.WrapAnywhere
+                                Layout.fillWidth: true
+                            }
+                            Label {
+                                visible: root.app.originKind === "epic" && !!root.app.wrapperLabel
+                                text: qsTr("Wrapper configurado")
+                            }
+                            Text {
+                                visible: root.app.originKind === "epic" && !!root.app.wrapperLabel
+                                text: root.app.wrapperLabel
+                                color: Theme.text
+                                font.family: Theme.fontMono
+                                font.pixelSize: 13
+                                Layout.fillWidth: true
+                            }
+
+                            Item {
+                                visible: root.app.originKind !== "epic"
+                                Layout.fillWidth: true
+                                implicitHeight: command.contentHeight + Theme.space12 * 2
+                                ShapeFrame {
+                                    anchors.fill: parent
+                                    cut: 8
+                                    fill: Theme.background
+                                    stroke: Theme.structure
+                                }
+                                TextEdit {
+                                    id: command
+                                    x: Theme.space12
+                                    y: Theme.space12
+                                    width: parent.width - Theme.space12 * 2
+                                    text: root.app.command || ""
+                                    readOnly: true
+                                    selectByMouse: true
+                                    color: Theme.text
+                                    selectionColor: Theme.accent
+                                    selectedTextColor: Theme.surface
+                                    wrapMode: TextEdit.WrapAnywhere
+                                    font.family: Theme.fontMono
+                                    font.pixelSize: 13
+                                    Accessible.name: qsTr("Inicialização")
+                                }
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: Theme.space8
+                                GeometricButton {
+                                    visible: root.app.originKind !== "epic"
+                                    text: captureHub.copied || qsTr("Copiar")
+                                    checked: !!captureHub.copied
+                                    Layout.preferredWidth: 120
+                                    onActivated: captureHub.copyCommand()
+                                }
+                                GeometricButton {
+                                    visible: root.app.originKind === "epic"
+                                    text: captureHub.copied || qsTr("Copiar ambiente")
+                                    checked: !!captureHub.copied
+                                    Layout.preferredWidth: 168
+                                    onActivated: captureHub.copyText(root.app.envId || "")
+                                }
+                                GeometricButton {
+                                    visible: root.app.originKind === "epic" && !!(root.app.heroicRun)
+                                    text: qsTr("Copiar wrapper")
+                                    compact: true
+                                    onActivated: captureHub.copyText(root.app.heroicRun || "")
+                                }
+                                Item { Layout.fillWidth: true }
+                            }
+
+                            Text {
+                                text: root.app.originKind === "epic"
+                                      ? qsTr("Ambiente e wrapper extra são campos separados. Wrapper extra: antes do já configurado.")
+                                      : root.app.originKind === "steam"
+                                      ? qsTr("Steam › Propriedades › Opções de inicialização.")
+                                      : qsTr("Terminal.")
+                                color: Theme.textSecondary
+                                font.family: Theme.fontUi
+                                font.pixelSize: 13
+                                wrapMode: Text.Wrap
+                                Layout.fillWidth: true
+                            }
+                            Text {
+                                visible: !captureHub.launcherStable
+                                text: qsTr("Launcher local. O comando pode mudar.")
+                                color: Theme.warning
+                                font.family: Theme.fontUi
+                                font.pixelSize: 13
+                                wrapMode: Text.Wrap
+                                Layout.fillWidth: true
+                            }
+                        }
                     }
                 }
             }
@@ -591,6 +714,7 @@ Item {
     Connections {
         target: captureHub
         function onSelectedChanged() {
+            root.setupOpen = false
             root.syncOptions()
             scroll.contentY = Math.min(scroll.contentY, Math.max(0, scroll.contentHeight - scroll.height))
         }

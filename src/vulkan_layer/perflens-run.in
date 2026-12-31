@@ -80,6 +80,8 @@ case "$claim_id" in
     steam:*) ;;
     native:|native:*[!A-Za-z0-9-]*) claim_id= ;;
     native:*) ;;
+    epic:|epic:*[!A-Za-z0-9._-]*) claim_id= ;;
+    epic:*) ;;
     *) claim_id= ;;
 esac
 if [ "${#claim_id}" -gt 80 ]; then
@@ -120,6 +122,17 @@ if [ "$instrument" -eq 1 ]; then
     case ":${VK_INSTANCE_LAYERS:-}:" in
         *":$layer_name:"*) ;;
         *) export VK_INSTANCE_LAYERS="${VK_INSTANCE_LAYERS:+$VK_INSTANCE_LAYERS:}$layer_name" ;;
+    esac
+    case ":${PRESSURE_VESSEL_FILESYSTEMS_RO:-}:" in
+        *":$layer_dir:"*) ;;
+        *)
+            if [ -n "${PRESSURE_VESSEL_FILESYSTEMS_RO:-}" ]; then
+                PRESSURE_VESSEL_FILESYSTEMS_RO="$layer_dir:$PRESSURE_VESSEL_FILESYSTEMS_RO"
+            else
+                PRESSURE_VESSEL_FILESYSTEMS_RO=$layer_dir
+            fi
+            export PRESSURE_VESSEL_FILESYSTEMS_RO
+            ;;
     esac
 fi
 

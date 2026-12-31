@@ -77,7 +77,7 @@ void timing(const char* label, const Distribution& d) {
                               << ' ' << label << "_p99_us=" << percentile(v, 99) / 1000.;
 }
 
-struct Producer { std::string application; std::string app_id; bool ended{}; };
+struct Producer { std::string application; std::string app_id; bool ended{}; unsigned resolve_tries{1}; };
 struct Queue {
     std::uint64_t seq{}, last_ns{}, missing{}, duplicate{}, late{}, dropped{}, epoch{};
     std::deque<sessions::FrameObservation> recent;
@@ -157,7 +157,8 @@ struct Receiver {
     bool stage_frames{true};
     std::uint64_t stage_before_ns{std::numeric_limits<std::uint64_t>::max()};
     Distribution ingestion, publish_cost, hook_cost, clock_cost, receive_cost, analysis_cost, call_duration;
-    std::uint64_t received{}, invalid{}, excluded{}, truncated_calls{}, stage_rejected{};
+    std::uint64_t datagrams{}, received{}, invalid{}, excluded{}, truncated_calls{}, stage_rejected{};
+    std::uint64_t bad_cred{}, identity_mismatch{}, protocol_error{}, identity_unverified{};
     std::uint64_t analysis_total_ns{}, peak_staging{};
     unsigned peak_drain{};
 
@@ -180,24 +181,60 @@ struct Receiver {
         sweep_claims();
     }
 
-    void accept(const Present& p, const ucred& cred, std::uint64_t now) {
-        if (p.tag != magic || p.version != 1 || p.size != sizeof(Present) || cred.uid != ::geteuid()
-            || cred.pid <= 0 || p.pid != unsigned(cred.pid) || !p.process_start || !p.sequence
+    void reject_protocol() { ++invalid; ++protocol_error; }
+    void reject_cred() { ++invalid; ++bad_cred; }
+    void reject_identity() { ++invalid; ++identity_mismatch; }
+
+    void accept(Present p, const ucred& cred, std::uint64_t now) {
+        if (p.tag != magic || p.version != 1 || p.size != sizeof(Present) || !p.process_start || !p.sequence
             || !p.instance || !p.device || !p.queue || !p.enter_ns || p.enter_ns > p.return_ns
             || p.return_ns > now || !p.target_count || p.target_count > max_targets
             || (p.flags & ~(truncated | individual_results | timings_sampled | reconnect))
-            || p.dropped >= p.sequence || (!synthetic_pids.empty() && !synthetic_pids.contains(cred.pid))) {
-            ++invalid; return;
+            || p.dropped >= p.sequence) {
+            reject_protocol();
+            return;
         }
+        if (cred.uid != ::geteuid() || cred.pid <= 0
+            || (!synthetic_pids.empty() && !synthetic_pids.contains(cred.pid))) {
+            reject_cred();
+            return;
+        }
+        const auto host_start = process_start(cred.pid);
+        if (!host_start || host_start != p.process_start) {
+            reject_identity();
+            return;
+        }
+        const auto ns = nspid_relation(cred.pid, p.pid);
+        if (ns == NspidView::Mismatch) {
+            reject_identity();
+            return;
+        }
+        if (ns == NspidView::Unknown && p.pid != unsigned(cred.pid)) {
+            ++identity_unverified;
+        }
+        p.pid = unsigned(cred.pid);
         const ProcessKey process{p.pid, p.process_start};
+        auto reclaim_ended = [&] {
+            for (auto it = producers.begin(); it != producers.end();) {
+                if (!it->second.ended) {
+                    ++it;
+                    continue;
+                }
+                std::erase_if(queues, [&](const auto& q) { return std::get<0>(q.first) == it->first; });
+                it = producers.erase(it);
+            }
+        };
         auto producer = producers.find(process);
         if (producer == producers.end()) {
+            if (producers.size() == limit) reclaim_ended();
             if (producers.size() == limit) { ++excluded; return; }
             struct stat peer_time{}, own_time{};
             const auto time_ns = "/proc/" + std::to_string(cred.pid) + "/ns/time";
-            if (process_start(cred.pid) != p.process_start || ::stat(time_ns.c_str(), &peer_time)
-                || ::stat("/proc/self/ns/time", &own_time) || peer_time.st_dev != own_time.st_dev
-                || peer_time.st_ino != own_time.st_ino) { ++invalid; return; }
+            if (::stat(time_ns.c_str(), &peer_time) || ::stat("/proc/self/ns/time", &own_time)
+                || peer_time.st_dev != own_time.st_dev || peer_time.st_ino != own_time.st_ino) {
+                reject_identity();
+                return;
+            }
             char comm[64]{};
             const auto path = "/proc/" + std::to_string(cred.pid) + "/comm";
             if (auto* f = std::fopen(path.c_str(), "re")) {
@@ -210,10 +247,18 @@ struct Receiver {
             sweep();
             auto claim = resolve_app_claim(cred.pid);
             producer = producers.emplace(process, Producer{comm, std::move(claim)}).first;
+        } else if (producer->second.app_id.empty() && producer->second.resolve_tries < 16
+                   && (received % 128ull) == 0) {
+            ++producer->second.resolve_tries;
+            if (auto claim = resolve_app_claim(cred.pid); !claim.empty())
+                producer->second.app_id = std::move(claim);
         }
         if (producer->second.ended) { ++invalid; return; }
         const QueueKey qk{process, p.instance, p.device, p.queue};
-        if (!queues.contains(qk) && queues.size() == limit) { ++excluded; return; }
+        if (!queues.contains(qk) && queues.size() == limit) {
+            reclaim_ended();
+            if (queues.size() == limit) { ++excluded; return; }
+        }
         auto& q = queues[qk];
         if (p.sequence == q.seq) { ++q.duplicate; return; }
         if (p.sequence < q.seq) {
@@ -269,11 +314,16 @@ struct Receiver {
         msg.msg_controllen = ancillary.size();
         const auto n = ::recvmsg(fd, &msg, MSG_DONTWAIT);
         if (n < 0) return false;
+        ++datagrams;
         const auto now = monotonic_ns();
         const auto* c = CMSG_FIRSTHDR(&msg);
         if (n != sizeof(p) || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))
             || !c || c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_CREDENTIALS
-            || c->cmsg_len != CMSG_LEN(sizeof(ucred))) { ++invalid; return true; }
+            || c->cmsg_len != CMSG_LEN(sizeof(ucred))) {
+            ++invalid;
+            ++bad_cred;
+            return true;
+        }
         ucred cred{};
         std::memcpy(&cred, CMSG_DATA(c), sizeof(cred));
         accept(p, cred, now);
@@ -308,7 +358,10 @@ struct Receiver {
         ::getrusage(RUSAGE_SELF, &usage);
         ::getrusage(RUSAGE_THREAD, &receiver_usage);
         const auto cpu = [](timeval t) { return t.tv_sec + t.tv_usec / 1e6; };
-        std::cout << "recebidos=" << received << " inválidos=" << invalid << " excluídos=" << excluded
+        std::cout << "datagramas=" << datagrams << " recebidos=" << received << " inválidos=" << invalid
+                  << " credenciais=" << bad_cred << " identidade=" << identity_mismatch
+                  << " identidade_não_verificada=" << identity_unverified
+                  << " protocolo=" << protocol_error << " excluídos=" << excluded
                   << " truncados=" << truncated_calls << " não_enfileirados=" << stage_rejected
                   << " estágio_pico=" << peak_staging
                   << " datagramas_pico_por_drenagem=" << peak_drain
@@ -361,7 +414,16 @@ bool self_test(const std::string& path, int fd) {
     p.version = 2;
     r.accept(p, cred, p.return_ns);
     const auto& q = r.queues.begin()->second;
-    if (q.missing != 1 || q.duplicate != 1 || q.late != 1 || r.invalid != 1) return false;
+    if (q.missing != 1 || q.duplicate != 1 || q.late != 1 || r.invalid != 1 || r.protocol_error != 1)
+        return false;
+    p.version = 1;
+    const auto accepted = r.received;
+    p.pid = 1;
+    p.sequence = 104;
+    p.enter_ns = p.return_ns += 10'000'000;
+    r.accept(p, cred, p.return_ns);
+    if (::getpid() != 1 && (r.received != accepted || r.identity_mismatch != 1)) return false;
+    p.pid = unsigned(cred.pid);
     EventDetector detector;
     for (unsigned i = 1; i <= 30; ++i)
         if (detector.observe(i * 33'333'333ull, 33'333'333)) return false;
@@ -688,7 +750,12 @@ perflens::frames::TraceData perflens::frames::Capture::trace(const std::optional
     std::lock_guard lock(impl_->mutex);
     auto& r = impl_->receiver;
     TraceData data;
+    data.datagrams = r.datagrams;
     data.received = r.received;
+    data.bad_cred = r.bad_cred;
+    data.identity_mismatch = r.identity_mismatch;
+    data.identity_unverified = r.identity_unverified;
+    data.protocol_error = r.protocol_error;
     data.analysis_ns = r.analysis_total_ns;
     data.peak_stage = r.peak_staging;
     timespec cpu{};

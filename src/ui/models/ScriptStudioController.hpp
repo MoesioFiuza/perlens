@@ -121,7 +121,7 @@ private:
     void rebuildLibrary();
     void log(const QString& kind, const QString& text);
     perflens::scripting::IpcRequest packRequest(const QString& op) const;
-    void applyResponse(const perflens::scripting::IpcResponse& res, const QString& op);
+    void applyResponse(const perflens::scripting::IpcResponse& res, const QString& op, const QString& executedCode);
     void tickPeriodic();
     void updateRuntime();
 

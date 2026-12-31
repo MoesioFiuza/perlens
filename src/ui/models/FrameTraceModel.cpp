@@ -10,6 +10,7 @@
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QSet>
 #include <QStandardPaths>
 #include <cmath>
 #include <limits>
@@ -173,6 +174,28 @@ QVariantMap render(const TraceData& data, const StreamKey& key, Bounds span, dou
 }
 }
 
+constexpr const char* kInvMetrics[] = {
+    "cpu.utilization", "gpu.utilization", "cpu.frequency", "gpu.clock.sclk",
+    "memory.used_ratio", "vram.used_ratio", "memory.used_bytes", "vram.used_bytes",
+    "cpu.temperature.package", "gpu.temperature", "gpu.power", "cpu.energy.package_watts",
+    "storage.read_bytes_per_s", "storage.write_bytes_per_s", "gtt.used_ratio",
+    "cpu.pressure.some.avg10", "memory.pressure.some.avg10", "storage.pressure.some.avg10"};
+
+QString metricUnit(std::string_view id) {
+    if (id.find("temperature") != std::string_view::npos) return QStringLiteral("°C");
+    if (id.find("power") != std::string_view::npos || id.find("watts") != std::string_view::npos)
+        return QStringLiteral("W");
+    if (id.find("frequency") != std::string_view::npos || id.find("clock") != std::string_view::npos)
+        return QStringLiteral("MHz");
+    if (id.find("per_s") != std::string_view::npos) return QStringLiteral("B/s");
+    if (id.find("bytes") != std::string_view::npos) return QStringLiteral("B");
+    return QStringLiteral("%");
+}
+
+bool isRate(std::string_view id) {
+    return id.find("per_s") != std::string_view::npos || id.find("bytes_per") != std::string_view::npos;
+}
+
 QVariantMap regionMap(const perflens::frames::RegionStats& r) {
     return {{"n", qulonglong(r.n)}, {"mean", r.mean}, {"median", r.median}, {"min", r.min},
             {"max", r.max}, {"p95", r.p95}, {"p95Valid", r.p95_valid}, {"complete", r.complete}};
@@ -212,6 +235,17 @@ QVariantMap packInvestigation(const perflens::frames::InvestigationResult& r, co
             {"resolutionNs", qlonglong(c.resolution_ns)},
             {"limitation", QString::fromStdString(c.limitation)}, {"values", values}, {"times", times}});
     }
+    QSet<QString> seen;
+    for (const auto& id : series) seen.insert(id.toString());
+    for (const char* id : kInvMetrics) {
+        const auto qid = QString::fromLatin1(id);
+        if (seen.contains(qid)) continue;
+        series.push_back(qid);
+        if (!visible.isEmpty() && !visible.contains(qid)) continue;
+        charts.push_back(QVariantMap{{"id", qid}, {"unit", metricUnit(id)}, {"rate", isRate(id)},
+            {"resolutionNs", 0}, {"limitation", tr("Não gravado neste recorte")},
+            {"values", QVariantList{}}, {"times", QVariantList{}}});
+    }
     for (const auto& a : r.associations) {
         assoc.push_back(QVariantMap{{"a", QString::fromStdString(a.metric_a)},
             {"b", QString::fromStdString(a.metric_b)}, {"pearson", a.pearson}, {"spearman", a.spearman},
@@ -238,15 +272,6 @@ QVariantMap packInvestigation(const perflens::frames::InvestigationResult& r, co
             {"process", process}, {"series", series}, {"visible", visible},
             {"domainStart", qlonglong(r.before_start)}, {"domainEnd", qlonglong(r.after_end)},
             {"origin", qulonglong(r.origin_ns)}, {"costMs", r.cost_ms}};
-}
-
-constexpr const char* kInvMetrics[] = {
-    "gpu.utilization", "cpu.utilization", "cpu.frequency", "memory.used_ratio", "vram.used_ratio",
-    "gtt.used_ratio", "storage.read_bytes_per_s", "cpu.pressure.some.avg10",
-    "memory.pressure.some.avg10", "storage.pressure.some.avg10", "gpu.temperature", "cpu.temperature.package"};
-
-bool isRate(std::string_view id) {
-    return id.find("per_s") != std::string_view::npos || id.find("bytes_per") != std::string_view::npos;
 }
 
 FrameTraceModel::FrameTraceModel(SessionController& sessions) : sessions_(sessions) {
@@ -427,7 +452,12 @@ void FrameTraceModel::submit() {
             out.view.insert("oldest", rel(range.from, data.origin));
             out.view.insert("latest", rel(range.to, data.origin));
             out.view.insert("received", qulonglong(data.received));
+            out.view.insert("datagrams", qulonglong(data.datagrams));
             out.view.insert("invalid", qulonglong(data.invalid));
+            out.view.insert("badCred", qulonglong(data.bad_cred));
+            out.view.insert("identityMismatch", qulonglong(data.identity_mismatch));
+            out.view.insert("identityUnverified", qulonglong(data.identity_unverified));
+            out.view.insert("protocolError", qulonglong(data.protocol_error));
             out.view.insert("excluded", qulonglong(data.excluded));
             out.view.insert("missing", qulonglong(data.missing));
             out.view.insert("producerDrops", qulonglong(data.dropped));
@@ -746,9 +776,7 @@ void FrameTraceModel::runInvestigation() {
             perflens::frames::MetricBand band;
             band.id = id;
             band.rate = isRate(id);
-            band.unit = band.rate ? "B/s" : (std::string(id).find("temperature") != std::string::npos ? "°C" :
-                       std::string(id).find("frequency") != std::string::npos ? "MHz" : "%");
-            if (std::string(id).find("pressure") != std::string::npos) band.unit = "%";
+            band.unit = metricUnit(id).toStdString();
             for (const auto& [t, v] : telemetry_->copyHistory(id))
                 band.points.push_back({t, v});
             if (!band.points.empty()) live.push_back(std::move(band));

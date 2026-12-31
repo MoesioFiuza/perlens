@@ -1,5 +1,6 @@
 #include "frames/Endpoint.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -77,10 +78,23 @@ int main() {
     const auto self = ::getpid();
     const auto ns = fr::pid_namespace(self);
     const auto start = fr::process_start(self);
+    expect(fr::nspid_relation(self, unsigned(self)) == fr::NspidView::Match, "NSpid do próprio processo");
+    {
+        const auto ids = fr::nspid_list(self);
+        expect(ids.empty() || std::find(ids.begin(), ids.end(), self) != ids.end(),
+               "NSpid inclui o PID visto pelo receptor");
+    }
+    expect(self == 1 || fr::nspid_relation(self, 1) == fr::NspidView::Mismatch
+               || fr::nspid_relation(self, 1) == fr::NspidView::Unknown,
+           "NSpid alheio não identifica");
 
-    expect(fr::valid_app_id("steam:3669870") && fr::valid_app_id("native:2f1c-ab"), "identidades válidas");
+    expect(fr::valid_app_id("steam:3669870") && fr::valid_app_id("native:2f1c-ab")
+               && fr::valid_app_id("epic:dc9d2e595d0e4650b35d659f90d41059"),
+           "identidades válidas");
     expect(!fr::valid_app_id("steam:") && !fr::valid_app_id("steam:12a") && !fr::valid_app_id("x:1")
-               && !fr::valid_app_id("native:a b") && !fr::valid_app_id("steam:12345678901"),
+               && !fr::valid_app_id("native:a b") && !fr::valid_app_id("steam:12345678901")
+               && !fr::valid_app_id("epic:") && !fr::valid_app_id("epic:bad id")
+               && !fr::valid_app_id("steam:2638890x"),
            "identidades recusadas");
     expect(!fr::write_app_claim(self, "steam:../x", error), "claim com identidade inválida recusado");
     expect(fr::resolve_app_claim(self).empty(), "sem claim, identidade desconhecida");

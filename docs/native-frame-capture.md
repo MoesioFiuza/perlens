@@ -68,12 +68,21 @@ individual. Um resultado subótimo agregado com vários alvos e sem `pResults`
 também não permite inferir o estado de cada alvo. Recriar uma swapchain,
 inclusive com reutilização do handle, produz um ID lógico novo.
 
-O receptor só admite processos cujo PID, início em `/proc/PID/stat` e
-namespace de tempo possam ser confirmados. O autoteste compara o valor do
-`CLOCK_MONOTONIC` com duas leituras adjacentes do `steady_clock` na máquina
-local; os testes entre processos verificam timestamps e latências plausíveis
-no mesmo namespace. O tempo civil não participa. O nome da aplicação vem de
-`/proc/PID/comm`, não de argumentos ou da captura de conteúdo.
+O receptor identifica o produtor pelas credenciais Unix (`SCM_CREDENTIALS`):
+UID, PID visível no namespace do receptor e `starttime` em `/proc/<pid>/stat`.
+A layer declara o PID de `getpid()` no seu namespace; em Flatpak/Pressure Vessel
+esse valor pode ser o NSpid interno, distinto do PID no host. A comparação
+directa dos dois números rejeitava datagramas válidos. O receptor confirma o
+PID declarado em `NSpid` de `/proc/<pid>/status` quando o ficheiro é legível;
+a chave do stream é PID do host + `starttime`. Sem `NSpid`, a identidade
+comercial não é inferida e o stream permanece associado só ao processo do
+kernel. UID, `SO_PASSCRED` e o namespace de tempo continuam obrigatórios.
+O autoteste compara o valor do `CLOCK_MONOTONIC` com duas leituras adjacentes
+do `steady_clock` na máquina local; os testes entre processos verificam
+timestamps e latências plausíveis no mesmo namespace de tempo. O tempo civil
+não participa. O nome da aplicação vem de `/proc/PID/comm`, não de argumentos
+ou da captura de conteúdo. `PERFLENS_APP_ID` é um claim do launcher, não
+prova de ingestão: o executável Windows pode não herdar essa variável.
 
 As estatísticas usam até os últimos 4.096 intervalos válidos de cada série.
 FPS = `1e9 × N / soma(ns)`; média = `soma(ns) / N`. Percentis por

@@ -29,8 +29,9 @@ public:
     Q_INVOKABLE void remove(int i);
     Q_INVOKABLE void move(int i, int direction);
     Q_INVOKABLE void setReference(int i);
-    Q_INVOKABLE void setRange(int i, int stream, double fromSeconds, double toSeconds);
-    Q_INVOKABLE QVariantList chart(const QString& kind, bool normalized) const;
+    Q_INVOKABLE void setRange(int i, int stream, double fromSeconds, double toSeconds, int swapchain = -1);
+    Q_INVOKABLE QVariantList chart(const QString& kind, bool normalized, int width = 320,
+                                  double viewStart = 0, double viewEnd = 0) const;
     Q_INVOKABLE bool exportTo(const QUrl& file, bool csv);
     void setTarget(double fps);
 

@@ -151,6 +151,7 @@ bool Recorder::start(std::string name, std::string description, WorkloadMeta wor
         frame_floor_ns_ = frames::monotonic_ns();
         frame_accepting_ = true;
         announced_producers_.clear();
+        identified_producers_.clear();
         stats_.useful_bytes = 0;
         rec_origin_ = std::chrono::steady_clock::now();
         pause_accum_ns_ = 0;
@@ -219,9 +220,12 @@ bool Recorder::ingest_frames(std::vector<FrameObservation> observations, std::ve
         batch.rel_ns = std::max(batch.rel_ns, static_cast<std::int64_t>(f.call.enter_ns) - origin_ns_);
     }
     batch.frames = std::move(observations);
-    // Cada produtor é gravado uma vez por sessão.
+    // Identidade pode chegar depois da primeira observação: reenvia só se ainda
+    // não havia declared_app ou se o produtor é novo.
     std::erase_if(producers, [&](const auto& p) {
-        return announced_producers_.contains({p.pid, p.process_start});
+        const auto key = std::pair{p.pid, p.process_start};
+        return announced_producers_.contains(key)
+            && (p.declared_app.empty() || identified_producers_.contains(key));
     });
     batch.producers = std::move(producers);
     const auto bytes = persist_bytes(batch);
@@ -230,7 +234,11 @@ bool Recorder::ingest_frames(std::vector<FrameObservation> observations, std::ve
         ++frame_epoch_;
         return false;
     }
-    for (const auto& p : batch.producers) announced_producers_.emplace(p.pid, p.process_start);
+    for (const auto& p : batch.producers) {
+        const auto key = std::pair{p.pid, p.process_start};
+        announced_producers_.insert(key);
+        if (!p.declared_app.empty()) identified_producers_.insert(key);
+    }
     queue_bytes_ += bytes;
     samples_.emplace_back(std::move(batch));
     stats_.queue_depth = static_cast<int>(samples_.size() + controls_.size());
@@ -695,10 +703,36 @@ void Recorder::writer_loop(std::stop_token stop) {
             last_checkpoint_ = std::chrono::steady_clock::now();
         }
 
+        const bool poll_sizes = now - last_sizes_ >= std::chrono::seconds{2} || stopping;
+        bool need_checkpoint = false;
         {
             std::lock_guard lock(mutex_);
-            if (now - last_sizes_ >= std::chrono::seconds{2} || stopping) {
-                const auto sz = store_.sizes();
+            need_checkpoint = state_ == RecorderState::Recording && stats_.wal_bytes > kCheckpointWalBytes
+                && now - last_checkpoint_ >= std::chrono::seconds{8};
+        }
+        PersistenceStats sz{};
+        PersistenceStats ck{};
+        if (poll_sizes) sz = store_.sizes();
+        if (need_checkpoint) {
+            (void)store_.checkpoint(false, ck, error);
+            last_checkpoint_ = now;
+            sz = store_.sizes();
+        }
+        {
+            std::lock_guard lock(mutex_);
+            if (need_checkpoint) {
+                stats_.checkpoint_ms = ck.checkpoint_ms;
+                stats_.wal_frames = ck.wal_frames;
+                stats_.wal_checkpointed = ck.wal_checkpointed;
+                stats_.wal_pending = ck.wal_pending;
+                stats_.checkpoint_rc = ck.checkpoint_rc;
+                stats_.checkpoint_reset_rc = ck.checkpoint_reset_rc;
+                stats_.checkpoints += ck.checkpoints;
+                stats_.checkpoints_full += ck.checkpoints_full;
+                stats_.checkpoints_partial += ck.checkpoints_partial;
+                if (!ck.checkpoint_result.empty()) stats_.checkpoint_result = ck.checkpoint_result;
+            }
+            if (poll_sizes || need_checkpoint) {
                 stats_.db_bytes = sz.db_bytes;
                 stats_.wal_bytes = sz.wal_bytes;
                 stats_.wal_bytes_peak = std::max(stats_.wal_bytes_peak, sz.wal_bytes);
@@ -713,15 +747,6 @@ void Recorder::writer_loop(std::stop_token stop) {
                 }
                 last_sizes_ = now;
                 sample_writer_costs(stats_);
-            }
-            if (state_ == RecorderState::Recording && stats_.wal_bytes > kCheckpointWalBytes
-                && now - last_checkpoint_ >= std::chrono::seconds{8}) {
-                (void)store_.checkpoint(false, stats_, error);
-                last_checkpoint_ = now;
-                const auto sz = store_.sizes();
-                stats_.db_bytes = sz.db_bytes;
-                stats_.wal_bytes = sz.wal_bytes;
-                stats_.shm_bytes = sz.shm_bytes;
             }
             stats_.exclusive = store_.exclusive();
             if (!error.empty()) stats_.last_error = error;

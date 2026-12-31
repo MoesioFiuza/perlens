@@ -1,6 +1,7 @@
 // Session Library: associações, metadados editáveis e cache de resumos.
 // Nada aqui altera frames, amostras ou o ambiente capturado.
 #include "Database.hpp"
+#include "apps/AppId.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -11,13 +12,7 @@ namespace perflens::sessions {
 namespace {
 
 bool application_id(std::string_view id) {
-    if (id.size() > 80) {
-        return false;
-    }
-    const bool steam = id.starts_with("steam:") && id.size() > 6;
-    const bool native = id.starts_with("native:") && id.size() > 7;
-    return (steam || native)
-        && std::all_of(id.begin(), id.end(), [](unsigned char c) { return c > 32 && c < 127; });
+    return perflens::apps::valid_app_id(id);
 }
 
 bool known_state(std::string_view s) {

@@ -1096,7 +1096,9 @@ bool SessionStore::write_snapshots(const std::string& session_id, const std::vec
             SqliteStmt producer;
             if (!producer.prepare(write_.get(),
                     "INSERT INTO session_producers(session_id,pid,process_start,comm,declared_app)"
-                    " VALUES(?,?,?,?,?) ON CONFLICT(session_id,pid,process_start) DO NOTHING", error)) {
+                    " VALUES(?,?,?,?,?) ON CONFLICT(session_id,pid,process_start) DO UPDATE SET"
+                    " declared_app=excluded.declared_app"
+                    " WHERE session_producers.declared_app IS NULL AND excluded.declared_app IS NOT NULL", error)) {
                 reset_writers();
                 return false;
             }
@@ -1633,13 +1635,15 @@ std::vector<std::string> SessionStore::metric_ids(const std::string& session_id)
 }
 
 PersistenceStats SessionStore::sizes() const {
-    std::scoped_lock guard(write_mutex_, query_mutex_);
     PersistenceStats s;
     s.db_bytes = file_size(paths_.db);
     s.wal_bytes = file_size(paths_.db + "-wal");
     s.shm_bytes = file_size(paths_.db + "-shm");
     s.exclusive = exclusive_;
-    fill_pragmas(s);
+    if (write_mutex_.try_lock()) {
+        fill_pragmas(s);
+        write_mutex_.unlock();
+    }
     return s;
 }
 

@@ -139,6 +139,9 @@ void formulas(SessionStore& store, std::string& error) {
           "intervalos na meta e tempo na meta são métricas distintas");
     check(conventional != against.end() && std::abs(16'670'000.0 - 1e9 / 60.0) > 1,
           "16,67 ms permanece distinto de 1000/60 ms");
+    const auto storage = pick("storage.read_bytes_per_s"), share = pick("time.above_16ms.ratio");
+    check(storage != against.end() && !storage->a && !storage->b, "armazenamento ausente permanece vazio");
+    check(share != against.end() && share->a && share->b, "duração acumulada com fração do tempo observado");
     auto zero = side;
     zero.gpu_power.mean_w = 0;
     zero.capture_coverage = 0.9;

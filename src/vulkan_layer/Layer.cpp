@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <sys/socket.h>
 #include <thread>
 #include <vector>
 
@@ -80,9 +81,30 @@ std::atomic<int> socket_fd{-1};
 std::atomic<bool> disconnected{};
 std::atomic<bool> mark_reconnect{};
 std::atomic<std::uint64_t> last_reconnect_ns{};
-std::uint64_t process_ticks{};
-pid_t producer_pid{};
-struct CloseSocket { ~CloseSocket() { if (const int fd = socket_fd.load(); fd >= 0) ::close(fd); } } close_socket;
+std::atomic<std::uint64_t> process_ticks{};
+std::atomic<pid_t> producer_pid{};
+std::mutex retire_mu;
+std::vector<int> retired_fds;
+
+void retire_fd(int fd) {
+    if (fd < 0) return;
+    ::shutdown(fd, SHUT_RDWR);
+    std::lock_guard lock(retire_mu);
+    retired_fds.push_back(fd);
+    while (retired_fds.size() > 4) {
+        ::close(retired_fds.front());
+        retired_fds.erase(retired_fds.begin());
+    }
+}
+
+struct CloseSocket {
+    ~CloseSocket() {
+        if (const int fd = socket_fd.exchange(-1); fd >= 0) ::close(fd);
+        std::lock_guard lock(retire_mu);
+        for (int fd : retired_fds) ::close(fd);
+        retired_fds.clear();
+    }
+} close_socket;
 
 bool try_connect(bool after_drop) {
     const auto pid = ::getpid();
@@ -90,9 +112,10 @@ bool try_connect(bool after_drop) {
     if (!ticks) return false;
     const auto fd = connect_producer(env_or_default_socket());
     if (fd < 0) return false;
-    producer_pid = pid;
-    process_ticks = ticks;
-    socket_fd.store(fd, std::memory_order_release);
+    producer_pid.store(pid, std::memory_order_relaxed);
+    process_ticks.store(ticks, std::memory_order_relaxed);
+    const int old = socket_fd.exchange(fd, std::memory_order_acq_rel);
+    if (old >= 0) retire_fd(old);
     disconnected.store(false, std::memory_order_relaxed);
     if (after_drop) mark_reconnect.store(true, std::memory_order_relaxed);
     return true;
@@ -100,8 +123,9 @@ bool try_connect(bool after_drop) {
 
 void setup() {
     std::lock_guard lock(producer_init);
-    if (socket_fd.load() >= 0 && !disconnected.load(std::memory_order_relaxed)) return;
-    if (socket_fd.load() >= 0) return;
+    if (socket_fd.load(std::memory_order_acquire) >= 0 && !disconnected.load(std::memory_order_relaxed)) return;
+    const int stale = socket_fd.exchange(-1, std::memory_order_acq_rel);
+    if (stale >= 0) retire_fd(stale);
     try_connect(false);
 }
 
@@ -113,9 +137,10 @@ void maybe_reconnect() {
     if (!last_reconnect_ns.compare_exchange_strong(last, now, std::memory_order_relaxed)) return;
     std::unique_lock lock(producer_init, std::try_to_lock);
     if (!lock) return;
+    if (socket_fd.load(std::memory_order_acquire) >= 0 && !disconnected.load(std::memory_order_relaxed)) return;
     const bool drop = disconnected.load(std::memory_order_relaxed);
     const int old = socket_fd.exchange(-1, std::memory_order_acq_rel);
-    if (old >= 0) ::close(old);
+    if (old >= 0) retire_fd(old);
     try_connect(drop || old >= 0);
 }
 template<class T> void* key(T handle) { return handle ? *reinterpret_cast<void* const*>(handle) : nullptr; }
@@ -218,7 +243,7 @@ ENTRY void CALL destroy_device(VkDevice device, const VkAllocationCallbacks* a) 
 }
 
 void remember_queue(VkDevice d, VkQueue q) noexcept {
-    if (!q || socket_fd.load(std::memory_order_acquire) < 0) return;
+    if (!q) return;
     try {
         registry.change([&](Dispatch& e) {
             if (std::ranges::any_of(e.queues, [&](const auto& v) { return v->handle == q && v->device == d; })) return;
@@ -268,7 +293,8 @@ ENTRY VkResult CALL present(VkQueue q, const VkPresentInfoKHR* info) noexcept {
     if (socket_fd.load(std::memory_order_acquire) < 0 || disconnected.load(std::memory_order_relaxed))
         maybe_reconnect();
     const int fd = socket_fd.load(std::memory_order_acquire);
-    const bool active = fd >= 0 && !disconnected.load(std::memory_order_relaxed) && producer_pid == ::getpid();
+    const bool active = fd >= 0 && !disconnected.load(std::memory_order_relaxed)
+        && producer_pid.load(std::memory_order_relaxed) == ::getpid();
     // Measure the full hook on roughly 1/64 calls per presenting thread.
     thread_local unsigned ticks{};
     const bool sample = active && (++ticks % 64 == 1);
@@ -301,15 +327,15 @@ ENTRY VkResult CALL present(VkQueue q, const VkPresentInfoKHR* info) noexcept {
     const auto rc = device.present(q, info);
     msg.return_ns = monotonic_ns();
     msg.result = rc;
-    msg.pid = producer_pid;
-    msg.process_start = process_ticks;
+    msg.pid = static_cast<std::uint32_t>(producer_pid.load(std::memory_order_relaxed));
+    msg.process_start = process_ticks.load(std::memory_order_relaxed);
     msg.instance = device.instance;
     msg.device = device.id;
     msg.queue = stream->id;
     msg.dropped = stream->lost.load(std::memory_order_relaxed);
-    if (info->pResults && (rc == VK_SUCCESS || rc == VK_SUBOPTIMAL_KHR)) msg.flags |= individual_results;
+    if (info->pResults) msg.flags |= individual_results;
     for (unsigned i = 0; i < msg.target_count; ++i)
-        msg.targets[i].result = (msg.flags & individual_results) ? info->pResults[i] : rc;
+        msg.targets[i].result = info->pResults ? info->pResults[i] : rc;
     if (sample) {
         msg.flags |= timings_sampled;
         msg.clock_cost_ns = msg.enter_ns - before_clock;

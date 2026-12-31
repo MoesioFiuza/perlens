@@ -782,8 +782,15 @@ void SessionController::persistDerived(const QVariantList& samples, const QStrin
             s.status = "available";
         }
         s.freshness = "fresh";
+        const auto origin = m.value(QStringLiteral("origin")).toString();
+        const auto session = m.value(QStringLiteral("session")).toString();
+        const auto at = m.value(QStringLiteral("at")).toLongLong();
+        const auto op = m.value(QStringLiteral("op")).toString();
         s.reason = "script=" + scriptId.toStdString() + " sha256=" + scriptHash.toStdString()
-            + " origin=custom";
+            + " origin=" + (origin.isEmpty() ? "custom" : origin.toStdString())
+            + " session=" + session.toStdString()
+            + " op=" + op.toStdString()
+            + " t=" + std::to_string(at);
         s.value = m.value(QStringLiteral("value")).toDouble();
         out.push_back(std::move(s));
         if (out.size() >= 8) {

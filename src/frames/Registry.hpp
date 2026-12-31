@@ -129,10 +129,7 @@ public:
                 add(sk, {FrameEvent::resumed, resumed, resumed});
             }
             s.inactive = false;
-            const bool known = (p.flags & individual_results) || p.target_count == 1
-                || (!(p.flags & truncated) && p.result == 0);
-            const bool vk_valid = known && (target.result == 0 || target.result == 1000001003)
-                && !(p.flags & truncated);
+            const bool vk_valid = present_target_valid(p, i);
             const bool valid = vk_valid && timing_valid;
             Series::Point point{p.enter_ns, 0, !vk_valid, !timing_valid, false};
             if (!s.count) {

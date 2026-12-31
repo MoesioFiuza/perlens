@@ -10,6 +10,7 @@
 #include <QVariantMap>
 #include <future>
 #include <mutex>
+#include <set>
 #include <vector>
 
 class CaptureHubModel final : public QObject {
@@ -25,6 +26,7 @@ class CaptureHubModel final : public QObject {
     Q_PROPERTY(QString copied READ copied NOTIFY copiedChanged)
     Q_PROPERTY(QString launcherPath READ launcherPath NOTIFY receiverChanged)
     Q_PROPERTY(bool launcherStable READ launcherStable NOTIFY receiverChanged)
+    Q_PROPERTY(QVariantMap heroic READ heroic NOTIFY heroicChanged)
 
 public:
     explicit CaptureHubModel(SessionController& sessions, QObject* parent = nullptr);
@@ -53,7 +55,11 @@ public:
     Q_INVOKABLE void setProfile(const QString& profile);
     Q_INVOKABLE QString compose() const;
     Q_INVOKABLE bool copyCommand();
+    Q_INVOKABLE bool copyText(const QString& text);
     Q_INVOKABLE bool addNative(const QString& name, const QString& path, const QString& notes);
+    Q_INVOKABLE bool installHeroic();
+    Q_INVOKABLE bool removeHeroic();
+    QVariantMap heroic() const { return heroic_; }
 
 signals:
     void applicationsChanged();
@@ -63,6 +69,7 @@ signals:
     void busyChanged();
     void receiverChanged();
     void copiedChanged();
+    void heroicChanged();
 
 private:
     void apply(std::vector<perflens::apps::Application> apps);
@@ -70,6 +77,8 @@ private:
     void updateStatus();
     void persistSelected();
     void describeSelected();
+    void refreshHeroic();
+    void refreshLive();
     QVariantMap toVariant(const perflens::apps::Application& a) const;
     SessionController& sessions_;
     std::vector<perflens::apps::Application> apps_;
@@ -79,6 +88,9 @@ private:
     QString status_;
     QString copied_;
     QString launcher_;
+    QVariantMap heroic_;
+    std::set<std::string> live_ids_;
+    QTimer live_;
     bool launcher_stable_{false};
     bool busy_{false};
     bool show_components_{false};

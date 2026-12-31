@@ -1,4 +1,5 @@
 #include "SessionLibraryModel.hpp"
+#include "apps/AppId.hpp"
 #include <QRegularExpression>
 
 #include <QDateTime>
@@ -456,7 +457,8 @@ QVariantMap SessionLibraryModel::groupRow(const Row& row) const {
     QUrl artwork;
     bool installed = false;
     if (item.group.kind == GroupKind::Application) {
-        origin = item.group.app_id.starts_with("steam:") ? QStringLiteral("Steam") : tr("Nativa");
+        origin = QString::fromUtf8(perflens::apps::origin_store(item.group.app_id));
+        if (origin.isEmpty()) origin = tr("Nativa");
         for (const auto& a : hub_.catalog()) {
             if (a.id == item.group.app_id) {
                 installed = true;
@@ -1096,7 +1098,9 @@ QVariantList SessionLibraryModel::associationChoices(const QStringList& ids, con
         }
         QVariantMap m{{QStringLiteral("id"), qs(a.id)},
                       {QStringLiteral("name"), name},
-                      {QStringLiteral("origin"), a.origin == perflens::apps::Origin::Steam ? QStringLiteral("Steam") : tr("Nativa")},
+                      {QStringLiteral("origin"), QString::fromUtf8(perflens::apps::origin_store(a.id)).isEmpty()
+                                                     ? tr("Nativa")
+                                                     : QString::fromUtf8(perflens::apps::origin_store(a.id))},
                       {QStringLiteral("reason"), reason}};
         (reason.isEmpty() ? rest : suggested).push_back(m);
     }

@@ -17,19 +17,23 @@
 #include <limits>
 #include <sstream>
 #include <sys/stat.h>
+#include <unordered_set>
 
 namespace perflens::sessions {
 namespace {
 
 constexpr std::int64_t kMaxGapNs = 5'000'000'000;
 constexpr std::size_t kMaxKeepIntervals = 2'000'000;
+constexpr std::size_t kMaxVisualIntervals = 200'000;
 constexpr std::size_t kMaxTelemetry = 262'144;
 constexpr unsigned kPage = 1024;
 constexpr const char* kHw[] = {
     "cpu.utilization", "gpu.utilization", "cpu.frequency", "gpu.clock.sclk", "gpu.clock.mclk",
     "cpu.temperature.package", "gpu.temperature", "gpu.temperature.junction", "vram.used_ratio",
-    "memory.used_ratio", "memory.used_bytes", "vram.used_bytes", "cpu.pressure.some.avg10", "memory.pressure.some.avg10",
-    "storage.pressure.some.avg10", "storage.read_bytes_per_s", "cpu.energy.package_watts", "gpu.power",
+    "memory.used_ratio", "memory.used_bytes", "vram.used_bytes", "memory.swap_used_bytes", "memory.swap_ratio",
+    "cpu.pressure.some.avg10", "memory.pressure.some.avg10", "storage.pressure.some.avg10",
+    "storage.read_bytes_per_s", "storage.write_bytes_per_s", "storage.read_iops", "storage.write_iops",
+    "cpu.energy.package_watts", "gpu.power",
     nullptr};
 
 std::string json_field(const std::string& j, std::string_view key) {
@@ -182,8 +186,15 @@ bool cancelled(const FrameScanOptions& opts) {
     return opts.cancel && opts.cancel->load(std::memory_order_relaxed);
 }
 
-// Envelope exclusivamente visual: primeiro, mínimo, máximo e último ponto real
-// por faixa temporal. Uma faixa com lacuna não é ligada às vizinhas.
+double percentile_sorted(const std::vector<double>& s, double p) {
+    if (s.empty()) return 0;
+    const auto n = s.size();
+    const auto rank = std::max<std::size_t>(1, static_cast<std::size_t>(std::ceil(p / 100.0 * static_cast<double>(n))));
+    return s[std::min(n, rank) - 1];
+}
+
+// Envelope exclusivamente visual: um ponto por faixa, com mediana e faixa de
+// percentis. Lacunas não ligam faixas vizinhas. Não altera estatísticas.
 class Envelope {
 public:
     Envelope(std::int64_t start, std::int64_t end)
@@ -192,32 +203,35 @@ public:
         const auto bucket = std::max<std::int64_t>(0, t - start_) / width_;
         if (bucket != bucket_) { flush(); bucket_ = bucket; }
         if (!v) { gap_ = t; return; }
-        const ComparePoint p{t, v};
-        if (!first_) first_ = min_ = max_ = p;
-        if (v < min_->value) min_ = p;
-        if (v > max_->value) max_ = p;
-        last_ = p;
+        if (!first_t_) first_t_ = t;
+        last_t_ = t;
+        values_.push_back(*v);
     }
     std::vector<ComparePoint> finish() { flush(); return std::move(points_); }
 private:
     void flush() {
-        if (gap_ && (!points_.empty() && points_.back().value)) points_.push_back({first_ ? first_->time_ns : *gap_, {}});
-        if (first_) {
-            std::array a{*first_, *min_, *max_, *last_};
-            std::stable_sort(a.begin(), a.end(), [](const auto& x, const auto& y) { return x.time_ns < y.time_ns; });
-            for (const auto& p : a) {
-                if (points_.empty() || !points_.back().value || points_.back().time_ns != p.time_ns) {
-                    if (gap_ && !points_.empty() && points_.back().value) points_.push_back({p.time_ns, {}});
-                    points_.push_back(p);
-                }
-            }
+        if (gap_ && (!points_.empty() && points_.back().value))
+            points_.push_back({first_t_ ? *first_t_ : *gap_, {}});
+        if (!values_.empty() && last_t_) {
+            std::sort(values_.begin(), values_.end());
+            ComparePoint p;
+            p.time_ns = *last_t_;
+            p.value = percentile_sorted(values_, 50);
+            p.lo = percentile_sorted(values_, 10);
+            p.hi = percentile_sorted(values_, 90);
+            p.min = values_.front();
+            p.max = values_.back();
+            points_.push_back(p);
         }
-        if (gap_ && first_) points_.push_back({last_->time_ns, {}});
-        first_.reset(); min_.reset(); max_.reset(); last_.reset(); gap_.reset();
+        if (gap_ && last_t_) points_.push_back({*last_t_, {}});
+        values_.clear();
+        first_t_.reset();
+        last_t_.reset();
+        gap_.reset();
     }
     std::int64_t start_, width_, bucket_{-1};
-    std::optional<ComparePoint> first_, min_, max_, last_;
-    std::optional<std::int64_t> gap_;
+    std::optional<std::int64_t> first_t_, last_t_, gap_;
+    std::vector<double> values_;
     std::vector<ComparePoint> points_;
 };
 
@@ -245,6 +259,67 @@ struct PowerCorrelation {
         ++power.matched_presentations;
     }
 };
+
+void compact_visual_series(std::vector<double>& ts, std::vector<double>& vs) {
+    if (ts.size() != vs.size() || ts.size() < 8) return;
+    const auto t0 = ts.front();
+    const auto t1 = ts.back();
+    if (!(t1 > t0)) return;
+    constexpr std::size_t buckets = kMaxVisualIntervals / 4;
+    struct Peak {
+        double tmin{}, tmax{}, vmin{}, vmax{};
+        bool any{};
+    };
+    std::vector<Peak> peaks(buckets);
+    const auto width = (t1 - t0) / static_cast<double>(buckets);
+    for (std::size_t i = 0; i < ts.size(); ++i) {
+        if (!std::isfinite(vs[i])) continue;
+        auto k = std::min(buckets - 1, static_cast<std::size_t>((ts[i] - t0) / width));
+        auto& b = peaks[k];
+        if (!b.any) {
+            b = {ts[i], ts[i], vs[i], vs[i], true};
+            continue;
+        }
+        if (vs[i] <= b.vmin) {
+            b.vmin = vs[i];
+            b.tmin = ts[i];
+        }
+        if (vs[i] >= b.vmax) {
+            b.vmax = vs[i];
+            b.tmax = ts[i];
+        }
+    }
+    std::vector<double> nt, nv;
+    nt.reserve(buckets * 2);
+    nv.reserve(buckets * 2);
+    bool gap = false;
+    for (const auto& b : peaks) {
+        if (!b.any) {
+            if (!gap && !nt.empty()) {
+                nt.push_back(nt.back());
+                nv.push_back(std::numeric_limits<double>::quiet_NaN());
+                gap = true;
+            }
+            continue;
+        }
+        gap = false;
+        if (b.tmin <= b.tmax) {
+            nt.push_back(b.tmin);
+            nv.push_back(b.vmin);
+            if (b.tmax != b.tmin) {
+                nt.push_back(b.tmax);
+                nv.push_back(b.vmax);
+            }
+        } else {
+            nt.push_back(b.tmax);
+            nv.push_back(b.vmax);
+            nt.push_back(b.tmin);
+            nv.push_back(b.vmin);
+        }
+    }
+    ts.swap(nt);
+    vs.swap(nv);
+}
 
 void downsample_series(FrameSideStats& side, const std::vector<std::uint64_t>& iv) {
     if (iv.empty()) {
@@ -390,11 +465,18 @@ void scan_frames(sqlite3* db, const std::string& id, const FrameStreamInfo& stre
     const auto last = stream.last_cursor > 0 ? stream.last_cursor : std::numeric_limits<std::int64_t>::max();
     const auto scope = std::optional<FrameReplayScope>{stream.scope};
     Envelope plot(t0, t1 > 0 ? t1 : std::max(t0, stream.last_ns - axis_origin));
-    std::uint64_t prev{}, epoch{}, seq{}, target{}, prev_target{};
+    std::uint64_t prev{}, epoch{}, seq{}, target{}, prev_target{}, prev_dropped{};
     std::int64_t clean_calls{}, lost_calls{}, excluded_calls{};
     std::size_t scanned = 0;
     std::int64_t covered_until = 0;
+    std::unordered_set<std::uint64_t> seen_targets;
     frames::EventDetector detector;
+    auto visual = [&](std::int64_t t, std::optional<double> v) {
+        if (side.series_t_s.size() >= kMaxVisualIntervals)
+            compact_visual_series(side.series_t_s, side.series_ft_ms);
+        side.series_t_s.push_back(t / 1e9);
+        side.series_ft_ms.push_back(v ? *v : std::numeric_limits<double>::quiet_NaN());
+    };
     auto event = [&](const std::optional<frames::FrameEvent>& e) {
         if (!e) return;
         if (e->kind == frames::FrameEvent::spike) ++side.spikes;
@@ -403,7 +485,7 @@ void scan_frames(sqlite3* db, const std::string& id, const FrameStreamInfo& stre
     };
     auto gap = [&](std::int64_t t) {
         event(detector.finish()); detector.discontinuity();
-        if (prev) { plot.add(t, {}); ++side.gaps; }
+        if (prev) { plot.add(t, {}); visual(t, {}); ++side.gaps; }
         prev = 0;
     };
     while (cursor < last && scanned < kMaxKeepIntervals && !cancelled(options)) {
@@ -420,19 +502,29 @@ void scan_frames(sqlite3* db, const std::string& id, const FrameStreamInfo& stre
             const auto t = static_cast<std::int64_t>(p.enter_ns) - axis_origin;
             if (t < t0 || (t1 > 0 && t >= t1)) continue;
             const bool same_epoch = epoch == ob.recording_epoch;
-            const auto missing = same_epoch && seq && p.sequence > seq ? p.sequence - seq - 1 : 0;
-            const auto dropped = same_epoch && seq ? std::max(missing, p.dropped) : 0;
-            if (dropped) { side.losses += dropped; lost_calls += dropped; }
-            if ((epoch && epoch != ob.recording_epoch) || dropped || (seq && p.sequence <= seq)
+            const auto seq_gap = same_epoch && seq && p.sequence > seq ? p.sequence - seq - 1 : 0;
+            const auto prod_gap = same_epoch && p.dropped > prev_dropped ? p.dropped - prev_dropped : 0;
+            const auto new_loss = std::max(seq_gap, prod_gap);
+            if (new_loss) { side.losses += static_cast<std::int64_t>(new_loss); lost_calls += static_cast<std::int64_t>(new_loss); }
+            if ((epoch && epoch != ob.recording_epoch) || new_loss || (seq && p.sequence <= seq)
                 || (ob.quality & FrameObservation::known_quality)) gap(t);
-            seq = p.sequence; epoch = ob.recording_epoch;
+            seq = p.sequence; epoch = ob.recording_epoch; prev_dropped = p.dropped;
             if (ob.quality & FrameObservation::known_quality) { ++excluded_calls; continue; }
+            bool vk_ok = false;
+            for (unsigned j = 0; j < p.target_count; ++j) {
+                if (swapchain && p.targets[j].swapchain != swapchain) continue;
+                vk_ok = frames::present_target_valid(p, j);
+                if (swapchain || vk_ok) break;
+            }
+            if (!vk_ok) { ++excluded_calls; continue; }
             const auto first_target = p.target_count ? p.targets[0].swapchain : 0;
             bool selected = !swapchain;
             for (unsigned j = 0; j < p.target_count; ++j) {
-                if (!target) target = p.targets[j].swapchain;
-                else if (target != p.targets[j].swapchain) side.swapchains = 2;
-                selected |= p.targets[j].swapchain == swapchain;
+                const auto id = p.targets[j].swapchain;
+                if (id && seen_targets.size() < 8) seen_targets.insert(id);
+                if (!target) target = id;
+                else if (target != id) side.swapchains = 2;
+                selected |= id == swapchain;
             }
             // Sem filtro de swapchain, uma troca de alvo é fronteira, nunca intervalo.
             if (!swapchain && prev && first_target != prev_target) gap(t);
@@ -447,6 +539,7 @@ void scan_frames(sqlite3* db, const std::string& id, const FrameStreamInfo& stre
                     if (ns > 1e9 / 30.0) side.time_above_ms += ns / 1e6;
                     event(detector.observe(p.enter_ns, ns));
                     plot.add(t, ns / 1e6);
+                    visual(t, ns / 1e6);
                     if (aligned) { gpu.match(start, t, side.gpu_power); cpu.match(start, t, side.cpu_power); }
                 } else side.truncated = true;
             }
@@ -458,7 +551,9 @@ void scan_frames(sqlite3* db, const std::string& id, const FrameStreamInfo& stre
     side.cancelled = cancelled(options);
     if (side.cancelled || !error.empty()) return;
     side.truncated |= scanned >= kMaxKeepIntervals && cursor < last;
-    side.swapchains = std::max(side.swapchains, target ? 1 : 0);
+    side.swapchains = std::max(side.swapchains, int(seen_targets.size()));
+    side.stream.targets.assign(seen_targets.begin(), seen_targets.end());
+    std::sort(side.stream.targets.begin(), side.stream.targets.end());
     event(detector.finish());
     side.presentations = static_cast<std::int64_t>(iv.size());
     side.interval_ns = side.observed_ns;
@@ -469,11 +564,7 @@ void scan_frames(sqlite3* db, const std::string& id, const FrameStreamInfo& stre
     std::vector<std::uint64_t> ordered;
     side.frametime = frames::summarize(std::move(iv), options.cancel, options.keep_distribution ? &ordered : nullptr);
     if (cancelled(options)) { side.cancelled = true; return; }
-    auto points = plot.finish();
-    for (const auto& point : points) if (point.value) {
-        side.series_t_s.push_back(point.time_ns / 1e9); side.series_ft_ms.push_back(*point.value);
-    }
-    side.plots.emplace("frametime.ms", std::move(points));
+    side.plots.emplace("frametime.ms", plot.finish());
     if (options.keep_distribution) side.distribution = make_distribution(ordered);
     for (auto* p : {&side.gpu_power, &side.cpu_power}) {
         if (p->matched_energy_j && p->matched_presentations) {
@@ -512,7 +603,8 @@ void load_hardware(sqlite3* db, const std::string& id, std::int64_t from, std::i
         std::optional<double> maximum, previous;
         std::int64_t prev_time{}, cursor = from > 0 ? from - 1 : -1;
         std::size_t seen{};
-        double integral = 0;
+        double integral = 0, sum = 0;
+        std::size_t n_ok{};
         while (!cancelled(opts) && seen < kMaxTelemetry) {
             SqliteStmt st;
             if (!st.prepare(db, "SELECT rel_ns,value,status,freshness FROM metric_samples WHERE session_id=?1 "
@@ -535,6 +627,8 @@ void load_hardware(sqlite3* db, const std::string& id, std::int64_t from, std::i
                     previous.reset(); plot.add(t, {}); continue;
                 }
                 maximum = maximum ? std::max(*maximum, value) : value;
+                sum += value;
+                ++n_ok;
                 if (previous) {
                     const auto dt = t - prev_time;
                     const auto pause = std::lower_bound(pauses.begin(), pauses.end(), prev_time);
@@ -552,24 +646,28 @@ void load_hardware(sqlite3* db, const std::string& id, std::int64_t from, std::i
             if (page < kPage) break;
         }
         side.telemetry_limited |= seen >= kMaxTelemetry;
-        if (!maximum) continue;
+        if (!n_ok || !maximum) continue;
         auto points = plot.finish();
         if (metric == "gpu.power") for (const auto& point : points) if (point.value) {
             side.series_power_t_s.push_back(point.time_ns / 1e9); side.series_power_w.push_back(*point.value);
         }
         side.plots.emplace(k, std::move(points));
         temporal::SeriesStats stats{};
+        stats.n = n_ok;
         stats.max = *maximum;
-        stats.sufficient = account.valid_ns > 0;
-        if (stats.sufficient) {
+        stats.mean = sum / static_cast<double>(n_ok);
+        stats.sufficient = true;
+        if (account.valid_ns > 0) {
             stats.time_weighted = true;
-            stats.mean = stats.time_weighted_mean = integral / (account.valid_ns / 1e9);
+            stats.time_weighted_mean = integral / (account.valid_ns / 1e9);
         }
         side.hardware.emplace(k, stats);
         if (power) {
             account.max_w = maximum;
-            if (account.valid_ns) { account.energy_j = integral; account.mean_w = stats.mean; }
-            else account.limitation = "Cobertura insuficiente para integrar potência.";
+            if (account.valid_ns) {
+                account.energy_j = integral;
+                account.mean_w = stats.time_weighted ? stats.time_weighted_mean : stats.mean;
+            } else account.limitation = "Cobertura insuficiente para integrar potência.";
             (metric == "gpu.power" ? side.gpu_power : side.cpu_power) = std::move(account);
         }
     }
@@ -724,13 +822,24 @@ std::vector<MetricPair> compare_frame_metrics(const FrameSideStats& a, const Fra
     hw("cpu.utilization", "%", false, false);
     hw("gpu.utilization", "%", false, false);
     hw("cpu.frequency", "MHz", false, false);
+    hw("gpu.clock.sclk", "MHz", false, false);
+    hw("gpu.clock.mclk", "MHz", false, false);
     hw("gpu.temperature", "°C", true, true);
     hw("gpu.temperature.junction", "°C", true, true);
     hw("cpu.temperature.package", "°C", true, true);
     hw("vram.used_ratio", "%", false, false);
+    hw("vram.used_bytes", "B", false, false);
     hw("memory.used_ratio", "%", false, false);
+    hw("memory.used_bytes", "B", false, false);
+    hw("memory.swap_ratio", "%", false, false);
+    hw("memory.swap_used_bytes", "B", false, false);
     hw("cpu.pressure.some.avg10", "%", true, false);
     hw("memory.pressure.some.avg10", "%", true, false);
+    hw("storage.read_bytes_per_s", "B/s", false, false);
+    hw("storage.write_bytes_per_s", "B/s", false, false);
+    hw("storage.read_iops", "/s", false, false);
+    hw("storage.write_iops", "/s", false, false);
+    hw("storage.pressure.some.avg10", "%", true, false);
     push(pair_metric("gpu.power.mean", "W", false, a.gpu_power.mean_w, b.gpu_power.mean_w,
                      "potência da GPU, não consumo total"));
     push(pair_metric("gpu.power.max", "W", false, a.gpu_power.max_w, b.gpu_power.max_w));
@@ -746,10 +855,6 @@ std::vector<MetricPair> compare_frame_metrics(const FrameSideStats& a, const Fra
     push(pair_metric("coverage.energy", "%", false, percent(a.energy_coverage), percent(b.energy_coverage)));
     push(pair_metric("gaps", "", true, a.stream.presentations ? std::optional<double>(a.gaps) : std::nullopt,
                      b.stream.presentations ? std::optional<double>(b.gaps) : std::nullopt));
-    hw("gpu.clock.sclk", "MHz", false, false);
-    hw("gpu.clock.mclk", "MHz", false, false);
-    hw("memory.used_bytes", "B", false, false);
-    hw("vram.used_bytes", "B", false, false);
     for (const auto* key : {"gpu.temperature", "gpu.temperature.junction", "cpu.temperature.package"}) {
         auto max = [&](const FrameSideStats& x) -> std::optional<double> {
             auto it = x.hardware.find(key);
@@ -773,9 +878,15 @@ std::vector<MetricPair> compare_frame_metrics(const FrameSideStats& a, const Fra
         const auto over = x.distribution->sum_above(1e9 / fps_target);
         return 100.0 * double(total - over) / double(total);
     };
+    auto share = [](const FrameSideStats& x, double budget_ns) -> std::optional<double> {
+        if (!x.distribution || x.observed_ns <= 0 || !std::isfinite(budget_ns) || budget_ns <= 0) return {};
+        return 100.0 * double(x.distribution->sum_above(budget_ns)) / double(x.observed_ns);
+    };
     for (auto [id,budget] : {std::pair{"time.above_16ms",16'670'000.0}, {"time.above_25ms",25'000'000.0},
-                             {"time.above_33ms",33'330'000.0}, {"target.above",1e9/fps_target}})
+                             {"time.above_33ms",33'330'000.0}, {"target.above",1e9/fps_target}}) {
         push(pair_metric(id,"s",true,above(a,budget),above(b,budget)));
+        push(pair_metric(std::string(id) + ".ratio", "%", true, share(a,budget), share(b,budget)));
+    }
     push(pair_metric("target.within", "%", false, within(a), within(b)));
     push(pair_metric("target.time_within", "%", false, time_within(a), time_within(b)));
     return metrics;
@@ -950,7 +1061,11 @@ std::vector<FrameStreamInfo> comparison_streams(sqlite3* db, const std::string& 
             "SELECT q.id,q.pid,q.process_start,q.instance,q.device,q.queue,"
             "(SELECT f.entry FROM frame_calls f WHERE f.stream_id=q.id ORDER BY f.id LIMIT 1),"
             "(SELECT f.entry FROM frame_calls f WHERE f.stream_id=q.id ORDER BY f.id DESC LIMIT 1),"
-            "(SELECT f.id FROM frame_calls f WHERE f.stream_id=q.id ORDER BY f.id DESC LIMIT 1) "
+            "(SELECT f.id FROM frame_calls f WHERE f.stream_id=q.id ORDER BY f.id DESC LIMIT 1),"
+            "(SELECT p.comm FROM session_producers p WHERE p.session_id=q.session_id AND p.pid=q.pid "
+            " AND p.process_start=q.process_start),"
+            "(SELECT p.declared_app FROM session_producers p WHERE p.session_id=q.session_id AND p.pid=q.pid "
+            " AND p.process_start=q.process_start) "
             "FROM frame_queues q WHERE q.session_id=?1 AND q.id>?2 ORDER BY q.id LIMIT 64", error)) return {};
         stmt.bind_text(1,id);
         stmt.bind_int64(2,cursor);
@@ -966,6 +1081,8 @@ std::vector<FrameStreamInfo> comparison_streams(sqlite3* db, const std::string& 
             s.first_ns = stmt.column_int64(6);
             s.last_ns = stmt.column_int64(7);
             s.last_cursor = stmt.column_int64(8);
+            if (!stmt.column_null(9)) s.comm = stmt.column_text(9);
+            if (!stmt.column_null(10)) s.declared_app = stmt.column_text(10);
             s.presentations = 1; // presença; a contagem real vem da leitura paginada
             s.identity = identity_of(s.scope, 0);
             streams.push_back(std::move(s));
@@ -1061,9 +1178,9 @@ FrameSideStats load_frame_side(const SessionStore& store, sqlite3* db, const Ses
         scan_frames(db, meta.id, side.stream, swapchain, side.range_begin_ns, side.range_end_ns,
                     axis_origin, origin > 0, side, gpu, cpu, error, options);
     side.cancelled = cancelled(options);
-    if (span > 0 && side.stream.presentations && side.frametime.n && !side.relative_to_stream)
+    if (span > 0 && side.frametime.n)
         side.temporal_coverage = double(side.observed_ns) / span;
-    if (span > 0 && side.gpu_power.valid_ns > 0 && !side.relative_to_stream)
+    if (span > 0 && side.gpu_power.valid_ns > 0)
         side.energy_coverage = double(side.gpu_power.valid_ns) / span;
     return side;
 }

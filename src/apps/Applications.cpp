@@ -1,10 +1,14 @@
 #include "Applications.hpp"
+#include "AppId.hpp"
 #include "KeyValues.hpp"
+#include "core/Version.hpp"
+#include "scripting/JsonMini.hpp"
 #include "sessions/Json.hpp"
 #include "sessions/Paths.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <filesystem>
@@ -12,6 +16,7 @@
 #include <initializer_list>
 #include <sstream>
 #include <system_error>
+#include <unistd.h>
 
 namespace perflens::apps {
 namespace {
@@ -71,6 +76,120 @@ std::string json_field(const std::string& j, std::string_view key) {
 bool readable_file(const std::filesystem::path& p) {
     std::error_code ec;
     return std::filesystem::is_regular_file(p, ec) && std::ifstream(p, std::ios::binary).good();
+}
+
+using perflens::scripting::Json;
+
+bool parse_json_file(const std::filesystem::path& path, std::size_t max, Json& out) {
+    const auto body = read_file(path, max);
+    return !body.empty() && perflens::scripting::json_document(body, out);
+}
+
+const Json* games_config_record(const Json& root, std::string_view app_name) {
+    if (root.type != Json::Type::Object) {
+        return nullptr;
+    }
+    if (const auto* rec = root.get(app_name); rec && rec->type == Json::Type::Object) {
+        return rec;
+    }
+    if (root.get("wineVersion") || root.get("wrapperOptions") || root.get("useGameMode")) {
+        return &root;
+    }
+    if (root.o.size() == 1 && root.o.begin()->second.type == Json::Type::Object) {
+        return &root.o.begin()->second;
+    }
+    return nullptr;
+}
+
+std::string wrapper_exe(const Json& game) {
+    const auto* wrap = game.get("wrapperOptions");
+    if (!wrap) {
+        return {};
+    }
+    if (wrap->type == Json::Type::Array) {
+        for (const auto& item : wrap->a) {
+            if (item.type != Json::Type::Object) {
+                continue;
+            }
+            auto exe = item.str("exe");
+            if (!exe.empty()) {
+                return exe;
+            }
+        }
+        return {};
+    }
+    return wrap->type == Json::Type::Object ? wrap->str("exe") : std::string{};
+}
+
+constexpr const char* kWrapperName = "perflens-run";
+constexpr const char* kLayerJson = "VK_LAYER_PERFLENS_frame_capture.json";
+constexpr const char* kLayerSo = "libperflens_frame_layer.so";
+
+bool layer_bundle(const std::filesystem::path& dir) {
+    return readable_file(dir / kLayerJson) && readable_file(dir / kLayerSo);
+}
+
+bool elf64_x86_64(const std::filesystem::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    unsigned char b[20]{};
+    if (!in.read(reinterpret_cast<char*>(b), 20)) {
+        return false;
+    }
+    return b[0] == 0x7f && b[1] == 'E' && b[2] == 'L' && b[3] == 'F' && b[4] == 2 && b[5] == 1 && b[18] == 0x3e
+        && b[19] == 0;
+}
+
+std::uintmax_t file_bytes(const std::filesystem::path& p) {
+    std::error_code ec;
+    const auto n = std::filesystem::file_size(p, ec);
+    return ec ? 0 : n;
+}
+
+bool copy_content(const std::filesystem::path& from, const std::filesystem::path& to, std::string& error) {
+    std::error_code ec;
+    const auto src = std::filesystem::weakly_canonical(from, ec);
+    if (ec || !std::filesystem::is_regular_file(src, ec)) {
+        error = "origem ilegível";
+        return false;
+    }
+    std::filesystem::create_directories(to.parent_path(), ec);
+    if (ec) {
+        error = ec.message();
+        return false;
+    }
+    std::filesystem::copy_file(src, to, std::filesystem::copy_options::overwrite_existing, ec);
+    if (ec) {
+        error = ec.message();
+        return false;
+    }
+    return true;
+}
+
+std::vector<std::string> heroic_config_roots() {
+    std::vector<std::string> out;
+    auto add = [&](std::string p) {
+        if (p.empty()) {
+            return;
+        }
+        std::error_code ec;
+        if (!std::filesystem::is_directory(p, ec)) {
+            return;
+        }
+        const auto c = std::filesystem::weakly_canonical(p, ec);
+        const auto s = ec ? p : c.string();
+        if (std::find(out.begin(), out.end(), s) == out.end()) {
+            out.push_back(s);
+        }
+    };
+    if (const char* x = std::getenv("XDG_CONFIG_HOME"); x && *x) {
+        add(std::string(x) + "/heroic");
+    }
+    const auto h = home_dir();
+    if (!h.empty()) {
+        add(h + "/.var/app/com.heroicgameslauncher.hgl/config/heroic");
+        add(h + "/.config/heroic");
+    }
+    return out;
 }
 
 // O cache da Steam teve três disposições: plana (<id>_nome.jpg), por AppID
@@ -328,6 +447,202 @@ std::optional<Application> native_application(std::string name, std::string path
     return a;
 }
 
+std::vector<Application> discover_heroic() {
+    std::vector<Application> out;
+    std::error_code ec;
+    for (const auto& root : heroic_config_roots()) {
+        Json installed;
+        if (!parse_json_file(std::filesystem::path(root) / "legendaryConfig" / "legendary" / "installed.json",
+                             8 << 20, installed)
+            || installed.type != Json::Type::Object) {
+            continue;
+        }
+        const bool flatpak = root.find("com.heroicgameslauncher.hgl") != std::string::npos;
+        for (const auto& [key, rec] : installed.o) {
+            if (rec.type != Json::Type::Object) {
+                continue;
+            }
+            auto app_name = rec.str("app_name");
+            if (app_name.empty()) {
+                app_name = key;
+            }
+            if (app_name.empty()) {
+                continue;
+            }
+            Application a;
+            a.origin = Origin::Epic;
+            a.store = "Epic Games";
+            a.launcher = flatpak ? "Heroic Flatpak" : "Heroic";
+            a.id = "epic:" + app_name;
+            if (!valid_app_id(a.id)) {
+                continue;
+            }
+            a.name = rec.str("title");
+            if (a.name.empty()) {
+                a.name = app_name;
+            }
+            a.install_dir = rec.str("install_path");
+            if (a.install_dir.empty() || !std::filesystem::is_directory(a.install_dir, ec)) {
+                continue;
+            }
+            a.library_root = root;
+            a.kind = Kind::Game;
+            Json cfg;
+            if (parse_json_file(std::filesystem::path(root) / "GamesConfig" / (app_name + ".json"), 1 << 20, cfg)) {
+                if (const auto* game = games_config_record(cfg, app_name)) {
+                    if (const auto* wine = game->get("wineVersion"); wine && wine->type == Json::Type::Object) {
+                        a.runtime = wine->str("name");
+                    }
+                    a.wrapper = wrapper_exe(*game);
+                    a.gamemode = game->boolean("useGameMode");
+                }
+            }
+            const auto icon = std::filesystem::path(root) / "icons" / (app_name + ".jpg");
+            const auto icon_png = std::filesystem::path(root) / "icons" / (app_name + ".png");
+            if (readable_file(icon)) {
+                a.artwork = icon.string();
+            } else if (readable_file(icon_png)) {
+                a.artwork = icon_png.string();
+            }
+            a.header = a.artwork;
+            a.icon = a.artwork;
+            if (std::any_of(out.begin(), out.end(), [&](const auto& x) { return x.id == a.id; })) {
+                continue;
+            }
+            out.push_back(std::move(a));
+        }
+    }
+    return out;
+}
+
+std::string heroic_integration_prefix() {
+    const auto h = home_dir();
+    return h.empty() ? std::string{} : h + "/Games/Heroic/perflens";
+}
+
+HeroicIntegration inspect_heroic_integration(std::string_view expected_version) {
+    HeroicIntegration r;
+    r.prefix = heroic_integration_prefix();
+    if (r.prefix.empty()) {
+        r.detail = "HOME ausente";
+        return r;
+    }
+    r.wrapper = r.prefix + "/" + kWrapperName;
+    r.layer_dir = r.prefix + "/native-capture";
+    {
+        std::ifstream in(std::filesystem::path(r.prefix) / "VERSION");
+        std::getline(in, r.version);
+    }
+    const bool wrap = readable_file(r.wrapper);
+    const bool bundle = layer_bundle(r.layer_dir);
+    const bool elf = bundle && elf64_x86_64(std::filesystem::path(r.layer_dir) / kLayerSo);
+    r.present = wrap && bundle && elf;
+    const auto want =
+        expected_version.empty() ? std::string(perflens::core::kAppVersion) : std::string(expected_version);
+    r.current = r.present && r.version == want;
+    if (!wrap) {
+        r.detail = "wrapper ausente";
+    } else if (!bundle) {
+        r.detail = "layer ausente";
+    } else if (!elf) {
+        r.detail = "biblioteca incompatível";
+    } else if (!r.current) {
+        r.detail = "versão distinta";
+    } else {
+        r.detail = "pronta";
+    }
+    return r;
+}
+
+bool install_heroic_integration(std::string_view source_wrapper, std::string_view source_layer_dir,
+                                std::string_view version, std::string& error) {
+    if (::geteuid() == 0) {
+        error = "não instalar como root";
+        return false;
+    }
+    const auto dest = heroic_integration_prefix();
+    const auto home = home_dir();
+    if (dest.empty() || home.empty()) {
+        error = "HOME ausente";
+        return false;
+    }
+    std::error_code ec;
+    if (!std::filesystem::is_directory(std::filesystem::path(home) / "Games" / "Heroic", ec)) {
+        error = "diretório Heroic ausente";
+        return false;
+    }
+    const auto src_wrap = std::filesystem::path(source_wrapper);
+    const auto src_layer = std::filesystem::path(source_layer_dir);
+    if (!readable_file(src_wrap) || !layer_bundle(src_layer) || !elf64_x86_64(src_layer / kLayerSo)) {
+        error = "componentes de origem incompletos";
+        return false;
+    }
+    const auto wrap_out = std::filesystem::path(dest) / kWrapperName;
+    const auto layer_out = std::filesystem::path(dest) / "native-capture";
+    if (!copy_content(src_wrap, wrap_out, error) || !copy_content(src_layer / kLayerJson, layer_out / kLayerJson, error)
+        || !copy_content(src_layer / kLayerSo, layer_out / kLayerSo, error)) {
+        return false;
+    }
+    std::filesystem::permissions(wrap_out,
+                                 std::filesystem::perms::owner_read | std::filesystem::perms::owner_write
+                                     | std::filesystem::perms::owner_exec | std::filesystem::perms::group_read
+                                     | std::filesystem::perms::group_exec | std::filesystem::perms::others_read
+                                     | std::filesystem::perms::others_exec,
+                                 ec);
+    std::filesystem::permissions(layer_out / kLayerSo,
+                                 std::filesystem::perms::owner_read | std::filesystem::perms::group_read
+                                     | std::filesystem::perms::others_read,
+                                 ec);
+    std::filesystem::permissions(layer_out / kLayerJson,
+                                 std::filesystem::perms::owner_read | std::filesystem::perms::group_read
+                                     | std::filesystem::perms::others_read,
+                                 ec);
+    const auto ver = version.empty() ? std::string(perflens::core::kAppVersion) : std::string(version);
+    {
+        std::ofstream out(std::filesystem::path(dest) / "VERSION", std::ios::binary | std::ios::trunc);
+        if (!out) {
+            error = "falha ao gravar VERSION";
+            return false;
+        }
+        out << ver << '\n'
+            << "wrapper " << file_bytes(wrap_out) << '\n'
+            << "layer " << file_bytes(layer_out / kLayerSo) << '\n'
+            << "manifest " << file_bytes(layer_out / kLayerJson) << '\n';
+    }
+    const auto st = inspect_heroic_integration(ver);
+    if (!st.current) {
+        error = st.detail;
+        return false;
+    }
+    return true;
+}
+
+bool remove_heroic_integration(std::string& error) {
+    if (::geteuid() == 0) {
+        error = "não remover como root";
+        return false;
+    }
+    const auto dest = heroic_integration_prefix();
+    if (dest.empty()) {
+        error = "HOME ausente";
+        return false;
+    }
+    std::error_code ec;
+    const std::filesystem::path prefix(dest);
+    const auto layer = prefix / "native-capture";
+    std::filesystem::remove(prefix / kWrapperName, ec);
+    std::filesystem::remove(prefix / "VERSION", ec);
+    std::filesystem::remove(layer / kLayerJson, ec);
+    std::filesystem::remove(layer / kLayerSo, ec);
+    std::filesystem::remove(layer, ec);
+    std::filesystem::remove(prefix, ec);
+    if (inspect_heroic_integration().present) {
+        error = "ficheiros residuais";
+        return false;
+    }
+    return true;
+}
+
 std::string applications_path() {
     const auto cfg = xdg_config();
     if (cfg.empty()) {
@@ -356,15 +671,19 @@ std::vector<Application> load_registry() {
         a.profile = json_field(body.substr(pos), "profile");
         a.native_path = json_field(body.substr(pos), "path");
         a.gamemode = json_field(body.substr(pos), "gamemode") == "1";
+        if (!valid_app_id(a.id)) {
+            ++pos;
+            continue;
+        }
         if (a.id.rfind("steam:", 0) == 0) {
             a.origin = Origin::Steam;
             a.steam_appid = static_cast<std::uint32_t>(std::strtoul(a.id.c_str() + 6, nullptr, 10));
+        } else if (a.id.rfind("epic:", 0) == 0) {
+            a.origin = Origin::Epic;
         } else {
             a.origin = Origin::Native;
         }
-        if (!a.id.empty()) {
-            out.push_back(std::move(a));
-        }
+        out.push_back(std::move(a));
         ++pos;
     }
     return out;
@@ -388,9 +707,10 @@ bool save_registry(const std::vector<Application>& apps, std::string& error) {
             o << ',';
         }
         first = false;
+        const char* origin = a.origin == Origin::Steam ? "steam" : a.origin == Origin::Epic ? "epic" : "native";
         o << perflens::sessions::json_object({{"id", a.id},
                                               {"name", a.name},
-                                              {"origin", a.origin == Origin::Steam ? "steam" : "native"},
+                                              {"origin", origin},
                                               {"path", a.native_path},
                                               {"notes", a.notes},
                                               {"launch", a.launch_options},
@@ -437,6 +757,15 @@ LaunchPlan compose_launch(const Application& app, std::string_view launcher, std
     };
     std::string prefix = "PERFLENS_APP_ID=" + quote(app.id) + " ";
     std::string core;
+    if (app.origin == Origin::Epic) {
+        const auto wrap = heroic_integration_prefix();
+        const auto bin = wrap.empty() ? std::string(run) : wrap + "/perflens-run";
+        plan.command = "PERFLENS_APP_ID=" + quote(app.id) + " " + quote(bin);
+        if (!app.wrapper.empty()) {
+            plan.command += " " + quote(app.wrapper);
+        }
+        return plan;
+    }
     if (app.origin == Origin::Native && !app.native_path.empty()) {
         core = quote(run) + (gamemode ? " gamemoderun " : " ") + quote(app.native_path);
     } else {

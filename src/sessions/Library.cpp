@@ -1,4 +1,5 @@
 #include "Library.hpp"
+#include "apps/AppId.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -58,6 +59,9 @@ std::optional<std::int64_t> to_int(const std::string& v) {
 std::string fallback_app_name(const std::string& app_id) {
     if (app_id.starts_with("steam:")) {
         return "Aplicação Steam " + app_id.substr(6);
+    }
+    if (app_id.starts_with("epic:")) {
+        return "Aplicação Epic";
     }
     return "Aplicação nativa";
 }

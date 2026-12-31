@@ -321,6 +321,17 @@ if(PERFLENS_NATIVE_CAPTURE)
     install(TARGETS perflens_frame_layer LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/perflens/native-capture)
     install(FILES "${PERFLENS_LAYER_DIR}/VK_LAYER_PERFLENS_frame_capture.json"
             DESTINATION ${CMAKE_INSTALL_LIBDIR}/perflens/native-capture)
+    option(PERFLENS_INSTALL_HEROIC "Install optional Heroic capture files under $HOME/Games/Heroic/perflens" OFF)
+    if(PERFLENS_INSTALL_HEROIC)
+        if(NOT DEFINED ENV{HOME} OR "$ENV{HOME}" STREQUAL "")
+            message(FATAL_ERROR "PERFLENS_INSTALL_HEROIC requer HOME")
+        endif()
+        set(PERFLENS_HEROIC_PREFIX "$ENV{HOME}/Games/Heroic/perflens")
+        install(PROGRAMS "${CMAKE_CURRENT_BINARY_DIR}/perflens-run" DESTINATION "${PERFLENS_HEROIC_PREFIX}")
+        install(TARGETS perflens_frame_layer LIBRARY DESTINATION "${PERFLENS_HEROIC_PREFIX}/native-capture")
+        install(FILES "${PERFLENS_LAYER_DIR}/VK_LAYER_PERFLENS_frame_capture.json"
+                DESTINATION "${PERFLENS_HEROIC_PREFIX}/native-capture")
+    endif()
 endif()
 
 install(TARGETS perflens RUNTIME DESTINATION bin)

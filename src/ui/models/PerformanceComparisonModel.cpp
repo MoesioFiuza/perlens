@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <vector>
 
 namespace {
 using namespace perflens::sessions;
@@ -149,7 +150,7 @@ void PerformanceComparisonModel::setTarget(double fps) {
     emit changed();
 }
 
-void PerformanceComparisonModel::setRange(int i, int stream, double from, double to) {
+void PerformanceComparisonModel::setRange(int i, int stream, double from, double to, int swapchain) {
     const auto* d = data(i);
     if (!d || !std::isfinite(from) || !std::isfinite(to) || from < 0 || to < 0 || from > 1e8 || to > 1e8
         || (to != 0 && to <= from)) {
@@ -159,8 +160,14 @@ void PerformanceComparisonModel::setRange(int i, int stream, double from, double
     }
     auto value = selection_[i];
     if (stream >= 0 && std::size_t(stream) < d->streams->size()) {
-        const auto base = qs((*d->streams)[stream].identity);
-        if (value.stream.section(u'/', 0, 4) != base) value.stream = base;
+        const auto& info = (*d->streams)[stream];
+        auto base = qs(info.identity).section(u'/', 0, 4);
+        const auto& ids = (base == qs(d->side->stream.identity).section(u'/', 0, 4)
+                           && !d->side->stream.targets.empty())
+            ? d->side->stream.targets : info.targets;
+        if (swapchain >= 0 && std::size_t(swapchain) < ids.size())
+            base += u'/' + QString::number(qulonglong(ids[swapchain]));
+        value.stream = base;
     }
     value.from = std::llround(from * 1e9);
     value.to = std::llround(to * 1e9);
@@ -281,12 +288,54 @@ QVariantList PerformanceComparisonModel::entries() const {
             row.insert("observedSeconds", s.observed_ns / 1e9);
             QVariantList streams;
             int current = -1;
+            QString previous;
+            int queue = 0;
+            const auto ended = s.summary.state == "completed" || s.summary.state == "interrupted"
+                || s.summary.state == "failed";
+            const auto live = s.summary.state == "recording" || s.summary.state == "paused";
             for (const auto& stream : *d->streams) {
-                if (qs(stream.identity) == qs(s.stream.identity).section(u'/',0,4)) current = streams.size();
-                streams.push_back(tr("Fluxo %1").arg(streams.size() + 1));
+                if (qs(stream.identity).section(u'/', 0, 4) == qs(s.stream.identity).section(u'/', 0, 4))
+                    current = streams.size();
+                const auto process = stream.comm.empty() ? tr("Processo %1").arg(stream.scope.pid)
+                                                         : qs(stream.comm);
+                const auto group = process != previous;
+                if (group) queue = 0;
+                ++queue;
+                previous = process;
+                QVariantList targets;
+                int currentTarget = -1;
+                const auto selected = s.stream.swapchain;
+                const auto& found = (qs(stream.identity).section(u'/', 0, 4)
+                    == qs(s.stream.identity).section(u'/', 0, 4) && !s.stream.targets.empty())
+                    ? s.stream.targets : stream.targets;
+                for (std::size_t t = 0; t < found.size(); ++t) {
+                    if (found[t] == selected) currentTarget = int(t);
+                    targets.append(QVariantMap{{"id", qulonglong(found[t])},
+                                               {"label", tr("Swapchain %1").arg(int(t) + 1)}});
+                }
+                const auto state = ended ? tr("Encerrado") : live ? tr("Ativo") : tr("Inativo");
+                QString name = group ? process : QString();
+                if (d->streams->size() > 1)
+                    name = name.isEmpty() ? tr("Fila %1").arg(queue) : name + u" · " + tr("Fila %1").arg(queue);
+                streams.push_back(QVariantMap{
+                    {"label", name.isEmpty() ? process : name},
+                    {"group", group ? process : QString()},
+                    {"pid", qulonglong(stream.scope.pid)},
+                    {"comm", qs(stream.comm)},
+                    {"application", qs(stream.declared_app)},
+                    {"state", state},
+                    {"swapchains", targets},
+                    {"swapchainIndex", currentTarget}});
             }
             row.insert("streams", streams);
             row.insert("streamIndex", current);
+            row.insert("swapchainIndex", s.stream.swapchain ? [&] {
+                for (const auto& stream : *d->streams)
+                    if (qs(stream.identity).section(u'/', 0, 4) == qs(s.stream.identity).section(u'/', 0, 4))
+                        for (std::size_t t = 0; t < stream.targets.size(); ++t)
+                            if (stream.targets[t] == s.stream.swapchain) return int(t);
+                return -1;
+            }() : -1);
             row.insert("stream", qs(s.stream.identity));
             row.insert("rangeStartNs", qlonglong(s.range_begin_ns));
             row.insert("rangeEndNs", qlonglong(s.range_end_ns));
@@ -381,40 +430,129 @@ QVariantList PerformanceComparisonModel::environment() const {
     return rows;
 }
 
-QVariantList PerformanceComparisonModel::chart(const QString& kind, bool normalized) const {
+QVariantList PerformanceComparisonModel::chart(const QString& kind, bool normalized, int width,
+                                              double viewStart, double viewEnd) const {
+    auto window_lo = viewStart;
+    auto window_hi = viewEnd;
     QVariantList series;
+    const auto plot_id = kind == "cpu.power" ? QStringLiteral("cpu.energy.package_watts")
+        : kind == "fps.windowed" ? QStringLiteral("frametime.ms") : kind;
+    const bool fps = kind == "fps.windowed";
+    auto push = [&](QVariantList& points, double t, QVariant v, QVariant lo = {}, QVariant hi = {},
+                    QVariant mn = {}, QVariant mx = {}) {
+        QVariantMap p{{"t", t}};
+        if (v.isValid()) p.insert("v", v);
+        if (lo.isValid()) p.insert("lo", lo);
+        if (hi.isValid()) p.insert("hi", hi);
+        if (mn.isValid()) p.insert("min", mn);
+        if (mx.isValid()) p.insert("max", mx);
+        points.append(p);
+    };
+    auto invert = [](double ms) { return ms > 0 && std::isfinite(ms) ? 1000.0 / ms : QVariant(); };
+    auto maybe = [&](std::optional<double> v) { return num(v); };
+    auto bucket_series = [&](const std::vector<double>& ts, const std::vector<double>& vs, QVariantList& points,
+                            double wall_s) {
+        if (ts.empty() || ts.size() != vs.size()) return;
+        double lo = window_lo, hi = window_hi;
+        if (!(hi > lo)) {
+            lo = ts.front();
+            hi = ts.back();
+            if (!(hi > lo)) hi = lo + 1;
+        }
+        const int bins = std::clamp(width > 0 ? width : 320, 48, 1600);
+        const double bin_s = wall_s > 0 ? wall_s / bins : (hi - lo) / std::max(1, bins);
+        std::size_t in_view = 0;
+        for (std::size_t k = 0; k < ts.size(); ++k)
+            if (ts[k] >= lo && ts[k] <= hi && std::isfinite(vs[k])) ++in_view;
+        const bool detail = in_view <= std::size_t(bins) * 2;
+        if (detail) {
+            bool gap = false;
+            for (std::size_t k = 0; k < ts.size(); ++k) {
+                if (ts[k] < lo || ts[k] > hi) continue;
+                if (!std::isfinite(vs[k])) { if (!gap) { push(points, ts[k], {}); gap = true; } continue; }
+                gap = false;
+                push(points, ts[k], fps ? invert(vs[k]) : vs[k]);
+            }
+            return;
+        }
+        struct Bin { std::vector<double> v; double t_last{}; bool any{}; bool gap{}; };
+        std::vector<Bin> bins_v;
+        bins_v.resize(static_cast<std::size_t>(bins));
+        for (std::size_t k = 0; k < ts.size(); ++k) {
+            if (ts[k] < lo || ts[k] > hi) continue;
+            auto i = std::min(bins - 1, int((ts[k] - lo) / (hi - lo) * bins));
+            if (i < 0) i = 0;
+            auto& b = bins_v[std::size_t(i)];
+            if (!std::isfinite(vs[k])) { b.gap = true; continue; }
+            b.v.push_back(vs[k]);
+            b.t_last = ts[k];
+            b.any = true;
+        }
+        bool connected = false;
+        for (auto& b : bins_v) {
+            if (!b.any) {
+                if (connected) { push(points, lo, {}); connected = false; }
+                continue;
+            }
+            std::sort(b.v.begin(), b.v.end());
+            const auto mid = b.v[(b.v.size() - 1) / 2];
+            const auto p10 = b.v[(b.v.size() * 10) / 100];
+            const auto p90 = b.v[std::min(b.v.size() - 1, (b.v.size() * 90) / 100)];
+            if (b.gap && connected) push(points, b.t_last, {});
+            if (fps) {
+                const auto rate = bin_s > 0 ? b.v.size() / bin_s : QVariant();
+                push(points, b.t_last, rate);
+            } else {
+                const auto vmin = *std::min_element(b.v.begin(), b.v.end());
+                const auto vmax = *std::max_element(b.v.begin(), b.v.end());
+                push(points, b.t_last, mid, p10, p90, vmin, vmax);
+            }
+            connected = true;
+        }
+    };
     for (int i = 0; valid(i); ++i) {
         QVariantList points;
         const auto* d = data(i);
-        auto point = [&](double x, QVariant y) {
-            QVariantMap p{{"t", x}};
-            if (y.isValid()) p.insert("v", y);
-            points.append(p);
-        };
         if (d) {
             const auto& s = *d->side;
             if (kind == "histogram" && s.frametime.n) {
                 for (std::size_t k = 0; k < s.frametime.histogram.size(); ++k)
-                    point(k, 100.0 * s.frametime.histogram[k] / s.frametime.n);
+                    push(points, k, 100.0 * s.frametime.histogram[k] / s.frametime.n);
             } else if ((kind == "cdf" || kind == "deviations") && s.distribution) {
                 const auto axis = frametime_cdf_axis();
                 const double offset = kind == "deviations" ? 1000 / target_ : 0;
                 for (std::size_t k = 0; k < s.distribution->cdf.size() && axis[k] < s.frametime.max; ++k)
-                    point(axis[k] - offset, 100 * s.distribution->cdf[k]);
-                if (s.frametime.n) point(s.frametime.max - offset, 100.0);
+                    push(points, axis[k] - offset, 100 * s.distribution->cdf[k]);
+                if (s.frametime.n) push(points, s.frametime.max - offset, 100.0);
             } else if (kind == "percentiles") {
                 const std::optional<double> vs[]{s.frametime.n ? std::optional(s.frametime.median) : std::nullopt,
                     s.frametime.p95, s.frametime.p99, s.frametime.p999};
-                for (int k = 0; k < 4; ++k) if (vs[k]) point(k, *vs[k]);
-            } else if (kind == "events" && s.observed_ns) point(0, s.events_per_min);
+                for (int k = 0; k < 4; ++k) if (vs[k]) push(points, k, *vs[k]);
+            } else if (kind == "events" && s.observed_ns) push(points, 0, s.events_per_min);
             else if (kind == "efficiency" && s.gpu_power.presents_per_j && s.gpu_power.matched_ns > 0) {
-                point(s.gpu_power.matched_presentations * 1e9 / s.gpu_power.matched_ns, *s.gpu_power.presents_per_j);
-            } else if (auto it = s.plots.find(kind.toStdString()); it != s.plots.end()) {
+                push(points, s.gpu_power.matched_presentations * 1e9 / s.gpu_power.matched_ns, *s.gpu_power.presents_per_j);
+            } else if ((kind == "frametime.ms" || fps) && !s.series_t_s.empty()) {
+                if (normalized) {
+                    std::vector<double> scaled;
+                    scaled.reserve(s.series_t_s.size());
+                    const auto origin = s.range_begin_ns / 1e9;
+                    const auto span = (s.range_end_ns - s.range_begin_ns) / 1e9;
+                    for (auto t : s.series_t_s) scaled.push_back(span > 0 ? 100.0 * (t - origin) / span : 0);
+                    const auto saved_lo = window_lo, saved_hi = window_hi;
+                    if (!(window_hi > window_lo)) { window_lo = 0; window_hi = 100; }
+                    const auto wall = (s.range_end_ns - s.range_begin_ns) / 1e9;
+                    bucket_series(scaled, s.series_ft_ms, points, wall);
+                    window_lo = saved_lo; window_hi = saved_hi;
+                } else bucket_series(s.series_t_s, s.series_ft_ms, points,
+                                     window_hi > window_lo ? window_hi - window_lo
+                                                           : (s.range_end_ns - s.range_begin_ns) / 1e9);
+            } else if (auto it = s.plots.find(plot_id.toStdString()); it != s.plots.end()) {
                 const auto span = s.range_end_ns - s.range_begin_ns;
-                if (!(normalized && s.relative_to_stream && kind != "frametime.ms"))
+                if (!(normalized && s.relative_to_stream && plot_id != "frametime.ms"))
                     for (const auto& p : it->second)
-                        point(normalized && span > 0 ? 100.0 * (p.time_ns - s.range_begin_ns) / span
-                                                    : (p.time_ns - s.range_begin_ns) / 1e9, num(p.value));
+                        push(points, normalized && span > 0 ? 100.0 * (p.time_ns - s.range_begin_ns) / span
+                                                            : (p.time_ns - s.range_begin_ns) / 1e9,
+                             maybe(p.value), maybe(p.lo), maybe(p.hi), maybe(p.min), maybe(p.max));
             }
         }
         series.append(QVariantMap{{"label",label(i)},{"points",points}});

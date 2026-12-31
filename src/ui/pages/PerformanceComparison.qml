@@ -16,7 +16,7 @@ Rectangle {
     property string chartId: "frametime.ms"
     property bool normalized: false
     property bool separate: false
-    property string yMode: "focus"
+    property string yMode: "full"
     property real viewStart: 0
     property real viewEnd: 0
     property real yManualLo: 0
@@ -30,9 +30,12 @@ Rectangle {
     readonly property var overview: ["fps.mean","fps.1pct_low","frametime.p99","events.per_min","gpu.power.mean"]
     readonly property var groups: [
         {name: qsTr("Fluidez"), ids: ["fps.mean","fps.1pct_low","fps.0.1pct_low","frametime.mean","frametime.median","frametime.p95","frametime.p99","frametime.p99.9"]},
-        {name: qsTr("Estabilidade"), ids: ["frametime.stddev","frametime.mad","events.per_min","time.above_16ms","time.above_25ms","time.above_33ms","gaps","losses","presentations","coverage","coverage.capture"]},
-        {name: qsTr("Hardware"), ids: ["cpu.utilization","gpu.utilization","cpu.frequency","gpu.clock.sclk","gpu.clock.mclk","cpu.temperature.package","cpu.temperature.package.max","gpu.temperature","gpu.temperature.max","gpu.temperature.junction","gpu.temperature.junction.max","memory.used_bytes","memory.used_ratio","vram.used_bytes","vram.used_ratio","cpu.pressure.some.avg10","memory.pressure.some.avg10"]},
-        {name: qsTr("Energia"), ids: ["gpu.power.mean","gpu.power.max","gpu.energy","gpu.presents_per_j","gpu.j_per_present","cpu.power.mean","cpu.power.max","cpu.energy","coverage.energy"]}
+        {name: qsTr("Estabilidade"), ids: ["frametime.stddev","frametime.mad","events.per_min","time.above_16ms","time.above_16ms.ratio","time.above_25ms","time.above_25ms.ratio","time.above_33ms","time.above_33ms.ratio","target.above","target.above.ratio","gaps","losses","presentations","coverage","coverage.capture"]},
+        {name: qsTr("CPU"), ids: ["cpu.utilization","cpu.frequency","cpu.temperature.package","cpu.temperature.package.max","cpu.power.mean","cpu.power.max","cpu.energy","cpu.pressure.some.avg10"]},
+        {name: qsTr("GPU"), ids: ["gpu.utilization","gpu.clock.sclk","gpu.clock.mclk","gpu.power.mean","gpu.power.max","gpu.energy","gpu.temperature","gpu.temperature.max","gpu.temperature.junction","gpu.temperature.junction.max","vram.used_bytes","vram.used_ratio"]},
+        {name: qsTr("Memória"), ids: ["memory.used_bytes","memory.used_ratio","memory.swap_used_bytes","memory.swap_ratio","memory.pressure.some.avg10"]},
+        {name: qsTr("Armazenamento"), ids: ["storage.read_bytes_per_s","storage.write_bytes_per_s","storage.read_iops","storage.write_iops","storage.pressure.some.avg10"]},
+        {name: qsTr("Energia"), ids: ["gpu.presents_per_j","gpu.j_per_present","coverage.energy"]}
     ]
     readonly property var names: ({
         "fps.mean": qsTr("FPS médio"), "fps.1pct_low": qsTr("1% Low"), "fps.0.1pct_low": qsTr("0,1% Low"),
@@ -54,6 +57,14 @@ Rectangle {
         "gpu.temperature.junction.max": qsTr("Hotspot máximo da GPU"), "memory.used_bytes": qsTr("RAM usada"),
         "memory.used_ratio": qsTr("Ocupação da RAM"), "vram.used_bytes": qsTr("VRAM usada"), "vram.used_ratio": qsTr("Ocupação da VRAM"),
         "cpu.pressure.some.avg10": qsTr("Pressão da CPU"), "memory.pressure.some.avg10": qsTr("Pressão de memória"),
+        "memory.swap_used_bytes": qsTr("Swap usado"), "memory.swap_ratio": qsTr("Ocupação de swap"),
+        "storage.read_bytes_per_s": qsTr("Leitura"), "storage.write_bytes_per_s": qsTr("Escrita"),
+        "storage.read_iops": qsTr("IOPS de leitura"), "storage.write_iops": qsTr("IOPS de escrita"),
+        "storage.pressure.some.avg10": qsTr("PSI de armazenamento"),
+        "time.above_16ms.ratio": qsTr("Fração acima de 16,67 ms"),
+        "time.above_25ms.ratio": qsTr("Fração acima de 25 ms"),
+        "time.above_33ms.ratio": qsTr("Fração acima de 33,33 ms"),
+        "target.above.ratio": qsTr("Fração acima da meta"),
         "gpu.power.mean": qsTr("Potência média da GPU"),
         "gpu.power.max": qsTr("Potência máxima da GPU"), "gpu.energy": qsTr("Energia da GPU"),
         "gpu.presents_per_j": qsTr("Apresentações por joule"), "gpu.j_per_present": qsTr("Joules por apresentação"),
@@ -82,15 +93,22 @@ Rectangle {
         vsync: "VSync", fps_limit: qsTr("Limite de FPS"), scenario: qsTr("Cenário")
     })
     readonly property var chartModes: [
-        {id:"frametime.ms", label:qsTr("Frametime"), x:qsTr("Tempo (s)"), y:"ms", time:true, focusHi: 1000/30},
+        {id:"frametime.ms", label:qsTr("Frametime"), x:qsTr("Tempo"), y:"ms", time:true, focusHi: 1000/30},
+        {id:"fps.windowed", label:qsTr("FPS"), x:qsTr("Tempo"), y:"FPS", time:true, focusHi: 144},
         {id:"histogram", label:qsTr("Histograma"), x:qsTr("Frametime (ms)"), y:"%", categories:["<4","4–7","7–9","9–17","17–26","26–34","34–50","50–100","≥100"]},
         {id:"cdf", label:qsTr("Distribuição acumulada"), x:qsTr("Frametime (ms)"), y:"%"},
         {id:"percentiles", label:qsTr("Percentis"), x:qsTr("Percentil"), y:"ms", categories:["P50","P95","P99","P99,9"]},
-        {id:"events", label:qsTr("Eventos/min"), x:qsTr("Sessões"), y:qsTr("eventos/min"), categories:[""]},
-        {id:"gpu.power", label:qsTr("Potência da GPU"), x:qsTr("Tempo (s)"), y:"W", time:true, focusHi: 0},
-        {id:"gpu.temperature", label:qsTr("Temperatura da GPU"), x:qsTr("Tempo (s)"), y:"°C", time:true},
+        {id:"cpu.utilization", label:qsTr("CPU"), x:qsTr("Tempo"), y:"%", time:true},
+        {id:"gpu.utilization", label:qsTr("GPU"), x:qsTr("Tempo"), y:"%", time:true},
+        {id:"memory.used_bytes", label:qsTr("RAM"), x:qsTr("Tempo"), y:"B", time:true},
+        {id:"vram.used_bytes", label:qsTr("VRAM"), x:qsTr("Tempo"), y:"B", time:true},
+        {id:"cpu.temperature.package", label:qsTr("Temperatura da CPU"), x:qsTr("Tempo"), y:"°C", time:true},
+        {id:"gpu.temperature", label:qsTr("Temperatura da GPU"), x:qsTr("Tempo"), y:"°C", time:true},
+        {id:"gpu.power", label:qsTr("Potência da GPU"), x:qsTr("Tempo"), y:"W", time:true, focusHi: 0},
+        {id:"cpu.power", label:qsTr("Potência da CPU"), x:qsTr("Tempo"), y:"W", time:true, focusHi: 0},
+        {id:"storage.read_bytes_per_s", label:qsTr("Leitura"), x:qsTr("Tempo"), y:"B/s", time:true},
         {id:"efficiency", label:qsTr("Desempenho e energia"), x:qsTr("FPS no intervalo comum"), y:qsTr("apresentações/J")},
-        {id:"deviations", label:qsTr("Desvio da meta"), x:qsTr("Frametime menos orçamento (ms)"), y:"%"}
+        {id:"deviations", label:qsTr("Cauda de frametime"), x:qsTr("Frametime menos orçamento (ms)"), y:"%"}
     ]
     function n(value, decimals) {
         return value === null || value === undefined || !isFinite(value) ? "—"
@@ -104,6 +122,8 @@ Rectangle {
         if (unit === "FPS" || unit === "1/s") unit = "FPS"
         let u = unit === "1/min" ? "/min" : unit === "1/J" ? qsTr("apres./J") : unit === "%" && delta ? "p.p." : unit
         if (unit === "B") { value /= 1073741824; u = "GiB"; digits = 1 }
+        if (unit === "B/s") { value /= 1048576; u = "MiB/s"; digits = 1 }
+        if (unit === "/s") { u = "IOPS"; digits = 0 }
         if (Math.abs(value) < .5 * Math.pow(10, -digits)) value = 0
         if (delta && value === 0) return ""
         return (delta && value > 0 ? "+" : "") + n(value, digits) + (u ? " " + u : "")
@@ -437,7 +457,9 @@ Rectangle {
                                 Layout.fillWidth: true
                                 text: !entry.modelData.ready ? ""
                                       : entry.modelData.streamIndex < 0 ? qsTr("Sem frames")
-                                        : entry.modelData.streams[entry.modelData.streamIndex]
+                                        : (entry.modelData.streams[entry.modelData.streamIndex].label
+                                           + (entry.modelData.streams[entry.modelData.streamIndex].state
+                                              ? " · " + entry.modelData.streams[entry.modelData.streamIndex].state : ""))
                             }
                             Caption {
                                 Layout.fillWidth: true
@@ -579,14 +601,14 @@ Rectangle {
                             Caption { text: qsTr("Intervalos na meta") }
                             CutBar {
                                 Layout.fillWidth: true
-                                ratio: (root.cellOf("target.within", card.index).value || 0) / 100
+                                ratio: { const v = root.cellOf("target.within", card.index).value; return v > 0 ? v / 100 : 0 }
                                 ink: root.colors[card.index]
                             }
                             Caption { font.family: Theme.fontMono; color: Theme.text; text: root.amount(root.cellOf("target.within", card.index).value, "%", false) }
                             Caption { text: qsTr("Tempo na meta") }
                             CutBar {
                                 Layout.fillWidth: true
-                                ratio: (root.cellOf("target.time_within", card.index).value || 0) / 100
+                                ratio: { const v = root.cellOf("target.time_within", card.index).value; return v > 0 ? v / 100 : 0 }
                                 ink: Theme.contrast
                             }
                             Caption { font.family: Theme.fontMono; color: Theme.text; text: root.amount(root.cellOf("target.time_within", card.index).value, "%", false) }
@@ -630,7 +652,7 @@ Rectangle {
                     required property var modelData
                     required property int index
                     title: modelData.name
-                    expanded: index < 2
+                    expanded: index < 4
                     Loader {
                         Layout.fillWidth: true
                         active: group.expanded
@@ -650,7 +672,11 @@ Rectangle {
             readonly property var plotSeries: {
                 const busy = root.model.busy
                 const entries = root.entries
-                return root.model.chart(root.chartId, root.normalized)
+                void plotHost.width
+                void root.viewStart
+                void root.viewEnd
+                return root.model.chart(root.chartId, root.normalized, Math.max(48, plotHost.width | 0),
+                                        root.viewStart, root.viewEnd)
             }
             readonly property var visibleSeries: {
                 const out = []
@@ -906,7 +932,10 @@ Rectangle {
                                 for (let j = 0; j < (cats.length || 5); ++j) {
                                     if (cats.length > 5 && w < 480 && j % 2) continue
                                     let v = cats.length ? j : lo + (hi - lo) * j / 4
-                                    c.fillText(cats.length ? cats[j] : root.n(v, Math.abs(hi - lo) < 20 ? 1 : 0), xpos(v), y0 + h + 16)
+                                    let tick = cats.length ? cats[j]
+                                        : mode.time && !root.normalized && hi - lo >= 90 ? Format.duration(v)
+                                        : root.n(v, Math.abs(hi - lo) < 20 ? 1 : 0)
+                                    c.fillText(tick, xpos(v), y0 + h + 16)
                                 }
                                 c.fillText(mode.time && root.normalized ? qsTr("Tempo normalizado (%)") : mode.x, x0 + w/2, height - 6)
                                 c.save(); c.beginPath(); c.rect(x0 - 4, y0 - 5, w + 8, h + 6); c.clip()
@@ -914,6 +943,16 @@ Rectangle {
                                 for (let j = 0; j < series.length; ++j) {
                                     let s = series[j], slot = Math.max(0, String(s.label).charCodeAt(0) - 65)
                                     c.strokeStyle = root.colors[slot]; c.fillStyle = root.colors[slot]; c.lineWidth = 2
+                                    c.setLineDash([])
+                                    c.globalAlpha = 0.22
+                                    for (const p of s.points) {
+                                        if (!root.plotted(p) || p.lo === undefined || p.hi === undefined) continue
+                                        const x = xpos(p.t)
+                                        const yHi = ypos(Math.min(top, Math.max(bot, p.hi)))
+                                        const yLo = ypos(Math.min(top, Math.max(bot, p.lo)))
+                                        c.fillRect(x - 1, yHi, 2, Math.max(1, yLo - yHi))
+                                    }
+                                    c.globalAlpha = 1
                                     c.setLineDash(root.patterns[slot])
                                     let connected = false, endX = Number.NaN
                                     c.beginPath()
@@ -921,10 +960,11 @@ Rectangle {
                                         if (!root.plotted(p)) { connected = false; continue }
                                         const x = xpos(p.t)
                                         endX = x
+                                        if (p.max !== undefined && (p.max > top || p.min < bot)) clipped = true
                                         if (p.v > top || p.v < bot) {
                                             clipped = true
                                             const y = ypos(Math.min(top, Math.max(bot, p.v)))
-                                            c.fillRect(x - 3, y - 3, 6, 6)
+                                            c.fillRect(x - 2, y - 2, 4, 4)
                                             connected = false
                                             continue
                                         }
@@ -935,6 +975,10 @@ Rectangle {
                                         } else if (mode.id === "efficiency" || s.points.length === 1) {
                                             c.fillRect(x - 3, y - 3, 6, 6)
                                         } else {
+                                            if (p.min !== undefined && p.max !== undefined && p.max !== p.min) {
+                                                c.fillRect(x - 0.5, ypos(Math.min(top, p.max)), 1,
+                                                           Math.max(1, ypos(Math.max(bot, p.min)) - ypos(Math.min(top, p.max))))
+                                            }
                                             if (connected) c.lineTo(x, y); else c.moveTo(x, y)
                                             connected = true
                                         }
@@ -974,7 +1018,10 @@ Rectangle {
                 Layout.fillHeight: false
                 Layout.preferredHeight: implicitHeight
                 font.family: Theme.fontMono
-                text: isNaN(root.inspectX) ? " " : qsTr("Cursor: %1 · %2 %3").arg(root.n(root.inspectX, 2)).arg(root.n(root.inspectY, 2)).arg(charts.mode ? charts.mode.y : "")
+                text: isNaN(root.inspectX) ? " " : qsTr("Cursor: %1 · %2 %3")
+                      .arg(charts.mode && charts.mode.time && !root.normalized
+                           ? Format.duration(root.inspectX) : root.n(root.inspectX, 2))
+                      .arg(root.n(root.inspectY, 2)).arg(charts.mode ? charts.mode.y : "")
             }
         }
     }
@@ -1081,8 +1128,11 @@ Rectangle {
         function edit(i) {
             row = i
             const s = root.entries[i]
-            stream.model = s.streams
+            stream.model = (s.streams || []).map(x => x.label + (x.state ? " · " + x.state : ""))
             stream.currentIndex = s.streamIndex
+            const sw = (s.streams && s.streams[s.streamIndex] && s.streams[s.streamIndex].swapchains) || []
+            swapchain.model = sw.map(x => x.label)
+            swapchain.currentIndex = s.swapchainIndex >= 0 ? s.swapchainIndex : -1
             start.text = root.n(s.from, 3)
             end.text = s.to ? root.n(s.to, 3) : ""
             open()
@@ -1092,12 +1142,30 @@ Rectangle {
                 if (!t.length) return 0
                 try { return Number.fromLocaleString(Qt.locale(), t) } catch (_) { return NaN }
             }
-            root.model.setRange(row, stream.currentIndex, parse(start.text), parse(end.text))
+            root.model.setRange(row, stream.currentIndex, parse(start.text), parse(end.text), swapchain.currentIndex)
             close()
         }
         ColumnLayout {
             width: parent.width
-            Pick { id: stream; Layout.fillWidth: true; visible: count > 0; Accessible.name: qsTr("Fluxo") }
+            Pick {
+                id: stream
+                Layout.fillWidth: true
+                visible: count > 1
+                Accessible.name: qsTr("Processo")
+                onActivated: {
+                    const s = root.entries[rangeDialog.row]
+                    const item = s && s.streams ? s.streams[currentIndex] : null
+                    const sw = (item && item.swapchains) || []
+                    swapchain.model = sw.map(x => x.label)
+                    swapchain.currentIndex = sw.length > 1 ? 0 : -1
+                }
+            }
+            Pick {
+                id: swapchain
+                Layout.fillWidth: true
+                visible: count > 1
+                Accessible.name: qsTr("Swapchain")
+            }
             Caption { text: qsTr("Início (s)") }
             TextField { id: start; Layout.fillWidth: true; validator: DoubleValidator { bottom: 0 } Accessible.name: qsTr("Início (s)") }
             Caption { text: qsTr("Fim (s)") }

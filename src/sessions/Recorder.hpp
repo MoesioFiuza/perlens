@@ -82,6 +82,7 @@ private:
     std::uint64_t frame_epoch_{}, frame_floor_ns_{};
     bool frame_accepting_{false};
     std::set<std::pair<std::uint32_t, std::uint64_t>> announced_producers_;
+    std::set<std::pair<std::uint32_t, std::uint64_t>> identified_producers_;
     PersistenceStats stats_{};
     mutable std::mutex mutex_;
     std::condition_variable cv_;

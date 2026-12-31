@@ -192,7 +192,7 @@ struct ProducerRecord {
     std::string declared_app;
 };
 
-// Associação editável entre sessão e aplicação (steam:<appid> | native:<uuid>).
+// Associação editável entre sessão e aplicação (steam:<appid> | native:<uuid> | epic:<app_name>).
 struct SessionApplication {
     std::string app_id;
     std::string app_name;

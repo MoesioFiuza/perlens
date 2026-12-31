@@ -16,7 +16,8 @@ struct TraceData {
     std::vector<FrameEvent> events;
     std::vector<sessions::FrameObservation> observations;
     std::optional<Registry::Series::Point> inspected;
-    std::uint64_t received{}, invalid{}, excluded{}, missing{}, dropped{}, origin{};
+    std::uint64_t datagrams{}, received{}, invalid{}, excluded{}, missing{}, dropped{}, origin{};
+    std::uint64_t bad_cred{}, identity_mismatch{}, protocol_error{}, identity_unverified{};
     std::uint64_t analysis_ns{}, receiver_cpu_ns{}, peak_stage{};
     bool limited{};
 };

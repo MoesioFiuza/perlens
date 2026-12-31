@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Transport.hpp"
+#include "apps/AppId.hpp"
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -122,20 +123,7 @@ inline constexpr std::size_t kClaimMaxBytes = 160;
 inline constexpr int kClaimAncestors = 32;
 
 inline bool valid_app_id(std::string_view id) noexcept {
-    if (id.size() > 80) {
-        return false;
-    }
-    if (id.starts_with("steam:")) {
-        id.remove_prefix(6);
-        return !id.empty() && id.size() <= 10
-            && std::all_of(id.begin(), id.end(), [](unsigned char c) { return std::isdigit(c); });
-    }
-    if (id.starts_with("native:")) {
-        id.remove_prefix(7);
-        return !id.empty()
-            && std::all_of(id.begin(), id.end(), [](unsigned char c) { return std::isalnum(c) || c == '-'; });
-    }
-    return false;
+    return perflens::apps::valid_app_id(id);
 }
 
 inline std::uint64_t pid_namespace(pid_t pid) noexcept {
@@ -246,16 +234,52 @@ inline bool write_app_claim(pid_t pid, std::string_view app_id, std::string& err
     return true;
 }
 
-// Sobe a cadeia de ancestrais do produtor, no namespace de PID do receptor,
-// até achar um claim cujo PID e início confiram. Sem correspondência, a
-// identidade fica desconhecida: não há heurística de recurso.
-inline std::string resolve_app_claim(pid_t producer) {
-    std::string dir;
-    if (producer <= 1 || !claims_dir(dir)) {
+// PERFLENS_APP_ID no ambiente de um ancestral vivo. Não substitui o claim:
+// só entra depois de o ficheiro falhar, e continua sujeito a valid_app_id.
+inline std::string env_app_id(pid_t pid) noexcept {
+    if (pid <= 1) {
         return {};
     }
-    const auto own_ns = pid_namespace(::getpid());
-    if (!own_ns) {
+    char path[64];
+    std::snprintf(path, sizeof(path), "/proc/%d/environ", int(pid));
+    const int fd = ::open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        return {};
+    }
+    std::string buf;
+    buf.resize(65536);
+    const auto n = ::read(fd, buf.data(), buf.size());
+    ::close(fd);
+    if (n <= 0) {
+        return {};
+    }
+    buf.resize(std::size_t(n));
+    constexpr std::string_view key = "PERFLENS_APP_ID=";
+    std::string_view text(buf);
+    while (!text.empty()) {
+        const auto end = text.find('\0');
+        const auto entry = text.substr(0, end == text.npos ? text.size() : end);
+        if (entry.starts_with(key)) {
+            const auto id = entry.substr(key.size());
+            return valid_app_id(id) ? std::string(id) : std::string{};
+        }
+        if (end == text.npos) {
+            break;
+        }
+        text.remove_prefix(end + 1);
+    }
+    return {};
+}
+
+// Sobe a cadeia de ancestrais do produtor no namespace do receptor. O ficheiro
+// pode chamar-se pelo PID host ou por um NSpid interior; o inode de namespace
+// tem de coincidir com o do ancestral vivo, e o início com /proc/stat. Sem
+// correspondência, tenta PERFLENS_APP_ID nesse ancestral. Sem heurística de
+// executável.
+inline std::string resolve_app_claim(pid_t producer) {
+    std::string dir;
+    const bool have_claims = producer > 1 && claims_dir(dir);
+    if (producer <= 1) {
         return {};
     }
     pid_t cur = producer;
@@ -264,10 +288,24 @@ inline std::string resolve_app_claim(pid_t producer) {
         if (!start) {
             return {};
         }
-        AppClaim claim;
-        if (read_claim_file(dir + '/' + std::to_string(int(cur)), claim) && claim.start == start
-            && claim.pidns == own_ns) {
-            return claim.app_id;
+        if (have_claims) {
+            const auto ns = pid_namespace(cur);
+            auto names = nspid_list(cur);
+            if (names.empty()) {
+                names.push_back(cur);
+            } else if (std::ranges::find(names, cur) == names.end()) {
+                names.insert(names.begin(), cur);
+            }
+            for (const auto name : names) {
+                AppClaim claim;
+                if (name > 1 && read_claim_file(dir + '/' + std::to_string(int(name)), claim)
+                    && claim.start == start && ns && claim.pidns == ns) {
+                    return claim.app_id;
+                }
+            }
+        }
+        if (auto from_env = env_app_id(cur); !from_env.empty()) {
+            return from_env;
         }
         cur = parent_of(cur);
     }
