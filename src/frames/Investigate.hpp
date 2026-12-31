@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <optional>
@@ -268,8 +269,7 @@ inline temporal::CorrelationResult associate(const std::string& metric, std::spa
     temporal::CorrelationResult r;
     r.metric_a = "frametime.ms";
     r.metric_b = metric;
-    r.limitation =
-        "Associação no alinhamento a desfasagem 0. Não implica causalidade. Defasagens não foram varridas.";
+    r.limitation = "Correlação não implica causalidade. Associação a defasagem 0.";
     const auto binned = bin_frames(frames, hw, std::max<std::int64_t>(tolerance / 2, 1));
     if (binned.size() < kMinPairs || hw.size() < kMinPairs) {
         r.reason = "Observações insuficientes para correlação (mínimo 12 pares)";
@@ -318,6 +318,12 @@ inline temporal::CorrelationResult associate(const std::string& metric, std::spa
     r.pearson = temporal::pearson(xs, ys);
     r.spearman = temporal::pearson(temporal::ranks(xs), temporal::ranks(ys));
     r.valid = true;
+    const auto span = hw.empty() ? 0 : (hw.back().monotonic_ns - hw.front().monotonic_ns);
+    r.coverage = span > 0 ? static_cast<double>(r.pairs) * 1e9 / static_cast<double>(span) : 0.0;
+    const double step = (hw.size() > 1 && span > 0)
+                            ? static_cast<double>(span) / (1e9 * static_cast<double>(hw.size() - 1))
+                            : static_cast<double>(tolerance) / 1e9;
+    temporal::apply_limited_lag(r, xs, ys, step);
     return r;
 }
 
@@ -382,6 +388,7 @@ inline const RegionStats* find_region(const std::vector<std::pair<std::string, R
 }
 
 inline InvestigationResult investigate(const InvestigationQuery& q) {
+    const auto t0 = std::chrono::steady_clock::now();
     InvestigationResult out;
     out.session_id = q.session_id;
     out.stream_id = q.stream_id;
@@ -398,6 +405,7 @@ inline InvestigationResult investigate(const InvestigationQuery& q) {
     out.preliminary = !q.future_complete;
     if (!q.clocks_aligned) {
         out.limitations.emplace_back("Relógios não coincidem; alinhamento recusado.");
+        out.cost_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return out;
     }
 
@@ -610,6 +618,7 @@ inline InvestigationResult investigate(const InvestigationQuery& q) {
 
     auto load_h = make_h("loading.shaders", "Carregamento ou shaders");
     load_h.missing.emplace_back("Sinal da aplicação ou do driver");
+    load_h.missing.emplace_back("Atividade de CPU e disco não prova compilação de shaders");
     load_h.observation = "Hipótese exploratória.";
     load_h.interpretation = "Não afirma compilação de shaders.";
     if (io && io->median > 80e6 && out.frames_event.median > 30) {
@@ -672,6 +681,7 @@ inline InvestigationResult investigate(const InvestigationQuery& q) {
     if (!any) {
         out.limitations.emplace_back("Nenhuma hipótese com evidências suficientes. Resultado inconclusivo.");
     }
+    out.cost_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return out;
 }
 

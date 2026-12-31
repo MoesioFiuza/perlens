@@ -8,21 +8,119 @@ if [ "$(id -u)" -eq 0 ]; then
     printf '%s\n' 'A captura não deve ser executada como root.' >&2
     exit 2
 fi
-layer_dir='@PERFLENS_LAYER_DIR_SH@'
-layer_name=VK_LAYER_PERFLENS_frame_capture
-if [ ! -r "$layer_dir/$layer_name.json" ] ||
-   [ ! -r "$layer_dir/@CMAKE_SHARED_LIBRARY_PREFIX@perflens_frame_layer@CMAKE_SHARED_LIBRARY_SUFFIX@" ]; then
-    printf '%s\n' 'Manifesto ou biblioteca local não encontrado.' >&2
-    exit 1
-fi
-# VK_LAYER_PATH, quando definido, tem precedência sobre VK_ADD_LAYER_PATH.
-if [ -n "${VK_LAYER_PATH:-}" ]; then
-    export VK_LAYER_PATH="$layer_dir:$VK_LAYER_PATH"
-else
-    export VK_ADD_LAYER_PATH="$layer_dir${VK_ADD_LAYER_PATH:+:$VK_ADD_LAYER_PATH}"
-fi
-case ":${VK_INSTANCE_LAYERS:-}:" in
-    *":$layer_name:"*) ;;
-    *) export VK_INSTANCE_LAYERS="${VK_INSTANCE_LAYERS:+$VK_INSTANCE_LAYERS:}$layer_name" ;;
+
+self=$0
+case "$self" in
+    /*) ;;
+    *) self=$(command -v -- "$self" 2>/dev/null || printf '%s' "$self") ;;
 esac
+self_dir=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd)
+
+find_layer() {
+    d=$1
+    if [ -r "$d/VK_LAYER_PERFLENS_frame_capture.json" ] &&
+       [ -r "$d/libperflens_frame_layer.so" ]; then
+        printf '%s' "$d"
+        return 0
+    fi
+    return 1
+}
+
+layer_dir=
+for cand in "$self_dir/native-capture" \
+            "$self_dir/../lib64/perflens/native-capture" \
+            "$self_dir/../lib/perflens/native-capture" \
+            "$self_dir"; do
+    if layer_dir=$(find_layer "$cand"); then
+        break
+    fi
+    layer_dir=
+done
+
+instrument=1
+if [ -z "$layer_dir" ]; then
+    printf '%s\n' 'PerfLens: layer local ausente; o jogo continua sem captura.' >&2
+    instrument=0
+fi
+
+runtime=${XDG_RUNTIME_DIR:-}
+ipc=
+case "$runtime" in
+    /*)
+        if [ -d "$runtime" ] && [ ! -L "$runtime" ]; then
+            ipc="$runtime/perflens"
+            if [ ! -e "$ipc" ]; then
+                mkdir -m 700 "$ipc" 2>/dev/null || true
+            fi
+            if [ -d "$ipc" ] && [ ! -L "$ipc" ]; then
+                : "${PERFLENS_FRAME_SOCKET:="$ipc/capture.sock"}"
+                export PERFLENS_FRAME_SOCKET
+                case ":${PRESSURE_VESSEL_FILESYSTEMS_RW:-}:" in
+                    *":$ipc:"*) ;;
+                    *)
+                        if [ -n "${PRESSURE_VESSEL_FILESYSTEMS_RW:-}" ]; then
+                            PRESSURE_VESSEL_FILESYSTEMS_RW="$ipc:$PRESSURE_VESSEL_FILESYSTEMS_RW"
+                        else
+                            PRESSURE_VESSEL_FILESYSTEMS_RW=$ipc
+                        fi
+                        export PRESSURE_VESSEL_FILESYSTEMS_RW
+                        ;;
+                esac
+            fi
+        fi
+        ;;
+esac
+
+# Identidade declarada: claims/<pid> com o início deste processo e o namespace
+# de PID, para o receptor validar a ancestralidade do produtor. Falha em
+# silêncio; o jogo arranca sempre.
+claim_id=${PERFLENS_APP_ID:-}
+case "$claim_id" in
+    steam:|steam:*[!0-9]*) claim_id= ;;
+    steam:*) ;;
+    native:|native:*[!A-Za-z0-9-]*) claim_id= ;;
+    native:*) ;;
+    *) claim_id= ;;
+esac
+if [ "${#claim_id}" -gt 80 ]; then
+    claim_id=
+fi
+if [ -n "$claim_id" ] && [ -n "$ipc" ] && [ -d "$ipc" ] && [ ! -L "$ipc" ]; then
+    mkdir -m 700 "$ipc/claims" 2>/dev/null || true
+    claim_start=$(
+        IFS= read -r line < "/proc/$$/stat" || exit 0
+        rest=${line##*) }
+        # shellcheck disable=SC2086
+        set -- $rest
+        [ "$#" -ge 20 ] && printf '%s' "${20}"
+    ) 2>/dev/null || claim_start=
+    claim_ns=$(readlink "/proc/$$/ns/pid" 2>/dev/null) || claim_ns=
+    claim_ns=${claim_ns#*[}
+    claim_ns=${claim_ns%]}
+    case "$claim_start" in ''|*[!0-9]*) claim_start= ;; esac
+    case "$claim_ns" in ''|*[!0-9]*) claim_ns= ;; esac
+    if [ -n "$claim_start" ] && [ -n "$claim_ns" ] && [ -d "$ipc/claims" ] && [ ! -L "$ipc/claims" ]; then
+        claim_tmp="$ipc/claims/.tmp.$$"
+        rm -f "$claim_tmp" 2>/dev/null || true
+        if (umask 077 && set -C &&
+            printf 'perflens-claim 1 %s %s %s\n' "$claim_start" "$claim_ns" "$claim_id" > "$claim_tmp") 2>/dev/null
+        then
+            mv -f "$claim_tmp" "$ipc/claims/$$" 2>/dev/null || rm -f "$claim_tmp" 2>/dev/null || true
+        fi
+    fi
+fi
+
+if [ "$instrument" -eq 1 ]; then
+    layer_name=VK_LAYER_PERFLENS_frame_capture
+    if [ -n "${VK_LAYER_PATH:-}" ]; then
+        export VK_LAYER_PATH="$layer_dir:$VK_LAYER_PATH"
+    else
+        export VK_ADD_LAYER_PATH="$layer_dir${VK_ADD_LAYER_PATH:+:$VK_ADD_LAYER_PATH}"
+    fi
+    case ":${VK_INSTANCE_LAYERS:-}:" in
+        *":$layer_name:"*) ;;
+        *) export VK_INSTANCE_LAYERS="${VK_INSTANCE_LAYERS:+$VK_INSTANCE_LAYERS:}$layer_name" ;;
+    esac
+fi
+
 exec "$@"

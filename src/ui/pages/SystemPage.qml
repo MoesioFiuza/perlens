@@ -121,69 +121,73 @@ PageScaffold {
                     ColumnLayout {
                         width: parent.width
                         spacing: 6
-                        Text {
-                            text: I18n.instrumentation
-                            color: Theme.textSecondary
-                            font.family: Theme.fontMono
-                            font.pixelSize: Theme.meta
-                            font.letterSpacing: 1.4
+                        GeometricButton {
+                            id: instrumentationDetails
+                            text: checked ? qsTr("Ocultar instrumentação") : I18n.instrumentation
+                            compact: true
+                            onActivated: checked = !checked
                         }
                         Repeater {
-                            model: [
+                            model: instrumentationDetails.checked ? [
                                 { k: "Coleta", v: telemetry.instrumentation.totalMs !== undefined
-                                    ? Number(telemetry.instrumentation.totalMs).toFixed(2) + " ms" : "—" },
+                                    ? Format.number(telemetry.instrumentation.totalMs, 2) + " ms" : "—" },
                                 { k: "Atraso", v: telemetry.instrumentation.lagMs !== undefined
-                                    ? Number(telemetry.instrumentation.lagMs).toFixed(2) + " ms" : "—" },
+                                    ? Format.number(telemetry.instrumentation.lagMs, 2) + " ms" : "—" },
                                 { k: "Descartados", v: telemetry.instrumentation.dropped !== undefined
                                     ? String(telemetry.instrumentation.dropped) : "—" },
                                 { k: "Amostras", v: telemetry.instrumentation.storedSamples !== undefined
                                     ? String(telemetry.instrumentation.storedSamples) : "—" },
-                                { k: "CPU próprio", v: telemetry.instrumentation.selfCpuAvailable
-                                    ? Number(telemetry.instrumentation.selfCpu).toFixed(2) + " %" : "—" },
-                                { k: "RSS próprio", v: telemetry.instrumentation.selfRssAvailable
+                                { k: qsTr("CPU do PerfLens"), v: telemetry.instrumentation.selfCpuAvailable
+                                    ? Format.number(telemetry.instrumentation.selfCpu, 2) + " %" : "—" },
+                                { k: qsTr("Memória residente"), v: telemetry.instrumentation.selfRssAvailable
                                     ? Format.bytes(telemetry.instrumentation.selfRss) : "—" },
+                                { k: qsTr("Memória proporcional"), v: telemetry.instrumentation.selfPssAvailable
+                                    ? Format.bytes(telemetry.instrumentation.selfPss) : "—" },
+                                { k: qsTr("Bytes escritos"), v: telemetry.instrumentation.selfWriteAvailable
+                                    ? Format.bytes(telemetry.instrumentation.selfWrite) + " · "
+                                      + Format.rate(telemetry.instrumentation.selfWritePerS) : "—" },
                                 { k: "Lua", v: telemetry.instrumentation.luaMs !== undefined
-                                    ? Number(telemetry.instrumentation.luaMs).toFixed(2) + " ms" : "—" },
-                                { k: "Fila persist.", v: session.persistStats.queueDepth !== undefined
+                                    ? Format.number(telemetry.instrumentation.luaMs, 2) + " ms" : "—" },
+                                { k: qsTr("Fila de gravação"), v: session.persistStats.queueDepth !== undefined
                                     ? String(session.persistStats.queueDepth) + " pico " + session.persistStats.queuePeak : "—" },
-                                { k: "Espera fila", v: session.persistStats.queueWaitMs !== undefined
-                                    ? Number(session.persistStats.queueWaitMs).toFixed(2) + " ms" : "—" },
-                                { k: "Escrita lote", v: session.persistStats.writeBatchMs !== undefined
-                                    ? Number(session.persistStats.writeBatchMs).toFixed(2) + " ms" : "—" },
+                                { k: qsTr("Espera na fila"), v: session.persistStats.queueWaitMs !== undefined
+                                    ? Format.number(session.persistStats.queueWaitMs, 2) + " ms" : "—" },
+                                { k: qsTr("Escrita em lote"), v: session.persistStats.writeBatchMs !== undefined
+                                    ? Format.number(session.persistStats.writeBatchMs, 2) + " ms" : "—" },
                                 { k: "Commit", v: session.persistStats.commitMs !== undefined
-                                    ? Number(session.persistStats.commitMs).toFixed(2) + " ms" : "—" },
+                                    ? Format.number(session.persistStats.commitMs, 2) + " ms" : "—" },
                                 { k: "Checkpoint", v: session.persistStats.checkpointMs !== undefined
-                                    ? Number(session.persistStats.checkpointMs).toFixed(2) + " ms" : "—" },
-                                { k: "Registos/s", v: session.persistStats.persistPerS !== undefined
-                                    ? Number(session.persistStats.persistPerS).toFixed(1) : "—" },
-                                { k: "Úteis/s", v: Format.bytes(session.persistStats.usefulBytesPerS || 0) + "/s" },
-                                { k: "write_bytes/s", v: Format.bytes(session.persistStats.ioWriteBytesPerS || 0) + "/s" },
-                                { k: "Txn/s", v: session.persistStats.txnPerS !== undefined
-                                    ? Number(session.persistStats.txnPerS).toFixed(2) : "—" },
-                                { k: "CPU writer", v: session.persistStats.writerCpu !== undefined
-                                    ? Number(session.persistStats.writerCpu).toFixed(2) + " %" : "—" },
+                                    ? Format.number(session.persistStats.checkpointMs, 2) + " ms" : "—" },
+                                { k: qsTr("Registros/s"), v: session.persistStats.persistPerS !== undefined
+                                    ? Format.number(session.persistStats.persistPerS, 1) : "—" },
+                                { k: qsTr("Dados úteis/s"), v: Format.rate(session.persistStats.usefulBytesPerS) },
+                                { k: qsTr("Taxa de escrita"), v: Format.rate(session.persistStats.ioWriteBytesPerS) },
+                                { k: qsTr("Transações/s"), v: session.persistStats.txnPerS !== undefined
+                                    ? Format.number(session.persistStats.txnPerS, 2) : "—" },
+                                { k: qsTr("CPU da gravação"), v: session.persistStats.writerCpu !== undefined
+                                    ? Format.number(session.persistStats.writerCpu, 2) + " %" : "—" },
                                 { k: "Finalização", v: session.persistStats.finalizeMs !== undefined
-                                    ? Number(session.persistStats.finalizeMs).toFixed(1) + " ms" : "—" },
+                                    ? Format.number(session.persistStats.finalizeMs, 1) + " ms" : "—" },
                                 { k: "Persistidas", v: String(session.persistStats.persisted || 0) },
                                 { k: "Não persistidas", v: String(session.persistStats.dropped || 0) },
                                 { k: "Base SQLite", v: Format.bytes(session.persistStats.dbBytes || 0) },
                                 { k: "WAL", v: Format.bytes(session.persistStats.walBytes || 0) },
                                 { k: "SHM", v: Format.bytes(session.persistStats.shmBytes || 0) },
-                                { k: "Snapshots/txn", v: String(session.persistStats.snapshotsPerTxn || 0) },
-                                { k: "Frames WAL", v: session.persistStats.walFrames !== undefined
+                                { k: qsTr("Amostras/transação"), v: String(session.persistStats.snapshotsPerTxn || 0) },
+                                { k: qsTr("Páginas do WAL"), v: session.persistStats.walFrames !== undefined
                                     ? String(session.persistStats.walFrames) + " ckpt "
                                       + String(session.persistStats.walCheckpointed || 0)
                                       + " pend. " + String(session.persistStats.walPending || 0) : "—" },
                                 { k: "Último checkpoint", v: session.persistStats.checkpointResult || "—" },
-                                { k: "Ckpt completos", v: String(session.persistStats.checkpointsFull || 0)
+                                { k: qsTr("Checkpoints"), v: String(session.persistStats.checkpointsFull || 0)
                                     + " parciais " + String(session.persistStats.checkpointsPartial || 0) },
                                 { k: "Amplificação", v: session.persistStats.writeAmp !== undefined
-                                    ? Number(session.persistStats.writeAmp).toFixed(1) + "×" : "—" },
-                                { k: "journal_mode", v: session.persistStats.journalMode || "—" },
-                                { k: "synchronous", v: session.persistStats.synchronous || "—" },
-                                { k: "wal_autocheckpoint", v: session.persistStats.walAutocheckpoint !== undefined
+                                    ? Format.number(session.persistStats.writeAmp, 1) + "×" : "—" },
+                                { k: qsTr("Modo do diário"), v: session.persistStats.journalMode || "—" },
+                                { k: qsTr("Sincronização"), v: session.persistStats.synchronous || "—" },
+                                { k: qsTr("Checkpoint automático"), v: session.persistStats.walAutocheckpoint !== undefined
                                     ? String(session.persistStats.walAutocheckpoint) : "—" }
-                            ]
+                            ] : []
                             RowLayout {
                                 Layout.fillWidth: true
                                 Text {
@@ -191,7 +195,8 @@ PageScaffold {
                                     color: Theme.textSecondary
                                     font.family: Theme.fontUi
                                     font.pixelSize: 13
-                                    Layout.preferredWidth: 132
+                                    Layout.preferredWidth: 160
+                                    wrapMode: Text.WordWrap
                                 }
                                 Text {
                                     text: modelData.v
@@ -203,9 +208,19 @@ PageScaffold {
                             }
                         }
                         Repeater {
-                            model: telemetry.instrumentation.collectors || []
+                            model: instrumentationDetails.checked ? (telemetry.instrumentation.threads || []) : []
                             Text {
-                                text: modelData.id + (modelData.ran ? "  " + Number(modelData.ms).toFixed(2) + " ms" : "  (intervalo)")
+                                text: modelData.name + "  " + Format.number(modelData.cpu, 1) + " %"
+                                color: Theme.textSecondary
+                                font.family: Theme.fontMono
+                                font.pixelSize: 11
+                                Layout.fillWidth: true
+                            }
+                        }
+                        Repeater {
+                            model: instrumentationDetails.checked ? (telemetry.instrumentation.collectors || []) : []
+                            Text {
+                                text: modelData.id + (modelData.ran ? "  " + Format.number(modelData.ms, 2) + " ms" : "  (intervalo)")
                                       + (modelData.failures ? "  ·  " + modelData.failures + " falhas" : "")
                                 color: Theme.textSecondary
                                 font.family: Theme.fontMono

@@ -71,6 +71,7 @@ public:
     void start();
     Q_INVOKABLE void setPaused(bool paused);
     void setIntervalMs(int ms);
+    void setGraphicProfile(bool enabled);
     void setUiActive(bool active);
     void setBackgroundCollection(bool enabled);
     void setSessions(SessionController* sessions);

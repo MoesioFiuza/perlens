@@ -20,3 +20,17 @@ compile_commands.json
 *.log
 core
 core.*
+docs/session-library.md
+docs/frame-correlation.md
+docs/frame-comparison.md
+AGENTS.md
+docs/BUILD.md
+docs/capture-hub.md
+docs/frame-correlation.md
+docs/frame-correlation.md
+docs/UI_STYLE_GUIDE.md
+docs/architecture/linux-collectors.md
+docs/UI_STYLE_GUIDE.md
+docs/frame-correlation.md
+docs/architecture/linux-collectors.md
+docs/UI_STYLE_GUIDE.md

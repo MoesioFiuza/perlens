@@ -70,7 +70,7 @@ Item {
     }
 
     function number(value, digits) {
-        return Number(value).toLocaleString(Qt.locale("pt_BR"), "f", digits)
+        return Number(value).toLocaleString(Qt.locale(), "f", digits)
     }
 
     function rate(sample) {
@@ -91,7 +91,7 @@ Item {
             return rate(sample)
         if (sample.unit === "MHz")
             return { value: number(sample.value / 1000, 2), unit: "GHz" }
-        return { value: String(sample.display).replace(".", ","), unit: sample.unit || "" }
+        return { value: String(sample.display), unit: sample.unit || "" }
     }
 
     function summary(title, main, secondaryPrefix, second, isRate) {
@@ -110,10 +110,10 @@ Item {
         switch (slot) {
         case 0:
             return {
-                title: "PerfLens", value: telemetry.demonstration ? "DEMO"
+                title: "PerfLens", value: telemetry.demonstration ? I18n.originDemo
+                                           : telemetry.collectionPaused ? I18n.collectionPaused
                                            : telemetry.collectionState === "live" ? I18n.live : qsTr("Iniciando"),
-                detail: I18n.overview, status: "available", unit: "",
-                reason: telemetry.demonstration ? I18n.demonstration : ""
+                detail: "", status: "available", unit: "", reason: ""
             }
         case 1:
             return summary(I18n.processor, metric("cpu.utilization"), "", metric("cpu.frequency"), false)

@@ -126,18 +126,46 @@ inline void frameTraceSmoke(QQuickWindow& window, CommandController& commands, S
 }
 
 inline void frameTraceProfile(QQuickWindow& window, CommandController& commands, SessionController& session,
-                              FrameTraceModel& model, const QString& mode) {
+                              SettingsController& settings, FrameTraceModel& model, const QString& mode) {
     const auto fixture = qEnvironmentVariable("PERFLENS_FRAME_TRACE_TEST_SESSION");
-    const bool record = mode == "D" || mode == "E" || mode == "F";
-    if (mode == "E") model.setSource(fixture);
+    const bool gate = mode == "H";
+    const bool record = mode == "D" || mode == "E" || mode == "F" || mode == "G" || gate;
+    const bool graphic = mode != "A";
+    settings.setGraphicProfile(graphic);
+    if (mode == "E" || mode == "G") model.setSource(fixture);
     if (mode != "A" && mode != "B") commands.execute(QStringLiteral("frames.trace"));
     if (mode == "F") window.showMinimized();
-    if (mode == "E") QTimer::singleShot(2600, &window, [&model] { model.follow(0); model.exact(); });
+    if (mode == "E") QTimer::singleShot(2600, &window, [&model] {
+        model.follow(0);
+        model.exact();
+        model.investigate(1.0, 40.0, 0, 5);
+    });
     QTimer::singleShot(600, &window, [&, record] {
-        if (record && !session.startRecording("Frame Trace profile", "Synthetic isolated fixture", {}, {}))
+        if (record && !session.startRecording(gate ? "Gate 07.4" : "Frame Trace profile",
+                                              "Synthetic isolated fixture", {}, {}))
             QCoreApplication::exit(1);
         else std::cout << "PROFILE_READY\n" << std::flush;
     });
+    if (gate) {
+        auto* inv = new QTimer(&window);
+        inv->setInterval(60'000);
+        QObject::connect(inv, &QTimer::timeout, &window, [&model] { model.investigate(1.0, 40.0, 0, 5); });
+        inv->start();
+        QTimer::singleShot(90'000, &window, [&model] { model.investigate(1.0, 40.0, 0, 5); });
+        auto* replay = new QTimer(&window);
+        replay->setInterval(300'000);
+        QObject::connect(replay, &QTimer::timeout, &window, [&session, &window] {
+            const auto id = QString::fromStdString(session.recorder()->current().id);
+            if (id.isEmpty()) {
+                return;
+            }
+            session.openReplay(id);
+            session.setReplayPlaying(true);
+            QTimer::singleShot(15'000, &window, [&session] { session.closeReplay(); });
+        });
+        replay->start();
+        return;
+    }
     if (mode == "D")
         QTimer::singleShot(2300, &window, [&session] { session.addMarker("workload_start", "Marco sintético", {}); });
     const auto elapsed = std::chrono::steady_clock::now();

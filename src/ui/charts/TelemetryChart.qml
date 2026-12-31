@@ -1,6 +1,8 @@
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Controls
 import PerfLens
+import "../Format.js" as Format
 
 Item {
     id: root
@@ -67,7 +69,7 @@ Item {
                     const t = root.times || []
                     if (t.length >= 2) {
                         const span = (Number(t[t.length - 1]) - Number(t[0])) / 1e9
-                        const lab = span >= 60 ? (span / 60).toFixed(0) + " min" : span.toFixed(0) + " s"
+                        const lab = Format.duration(span)
                         return "← " + lab + " · " + I18n.recent + " →"
                     }
                     return "← " + I18n.older + " · " + I18n.recent + " →"
@@ -87,13 +89,13 @@ Item {
                 visible: root.showReferences
                 AxisText {
                     text: root.percentScale ? "100 %"
-                          : (root.seriesMax.toFixed(root.unit === "°C" || root.unit === "W" ? 0 : 1)
+                          : (Format.number(root.seriesMax, root.unit === "°C" || root.unit === "W" ? 0 : 1)
                              + (root.unit ? " " + root.unit : ""))
                 }
                 Item { Layout.fillHeight: true }
                 AxisText {
                     text: root.percentScale ? "0 %"
-                          : (Math.min(0, root.seriesMin).toFixed(root.unit === "°C" || root.unit === "W" ? 0 : 1)
+                          : (Format.number(Math.min(0, root.seriesMin), root.unit === "°C" || root.unit === "W" ? 0 : 1)
                              + (root.unit ? " " + root.unit : ""))
                 }
             }
@@ -121,7 +123,10 @@ Item {
             visible: !root.canPlot
             Layout.fillWidth: true
             Layout.fillHeight: true
-            text: root.available ? I18n.waitingMore : root.emptyReason
+            text: root.available ? I18n.waitingMore : I18n.unavailable
+            HoverHandler { id: reasonHover }
+            ToolTip.visible: reasonHover.hovered && !root.available && !!root.emptyReason
+            ToolTip.text: root.emptyReason
             color: Theme.unavailable
             font.family: Theme.fontUi
             font.pixelSize: Theme.meta

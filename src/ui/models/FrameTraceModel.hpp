@@ -20,7 +20,7 @@ class FrameTraceModel final : public QObject {
     Q_PROPERTY(double threshold READ threshold NOTIFY changed)
     Q_PROPERTY(QString selected READ selected NOTIFY changed)
     Q_PROPERTY(QString source READ source NOTIFY changed)
-    Q_PROPERTY(QVariantMap launcher READ launcher CONSTANT)
+    Q_PROPERTY(QVariantMap launcher READ launcher NOTIFY changed)
     Q_PROPERTY(QVariantMap investigation READ investigation NOTIFY investigationChanged)
 public:
     explicit FrameTraceModel(SessionController& sessions);

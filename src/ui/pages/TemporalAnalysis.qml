@@ -1,6 +1,8 @@
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Controls
 import PerfLens
+import "../Format.js" as Format
 
 ColumnLayout {
     id: root
@@ -13,6 +15,11 @@ ColumnLayout {
             if (track.selected)
                 out.push(track)
         return out
+    }
+
+    function name(id) {
+        const track = (telemetry.temporalTracks || []).find(item => item.id === id)
+        return Format.metricName(id, track ? track.label : "")
     }
 
     function timeAt(x, width) {
@@ -37,7 +44,7 @@ ColumnLayout {
         Repeater {
             model: [10, 30, 60, 300, 900]
             Text {
-                text: modelData < 60 ? modelData + "s" : (modelData / 60) + "m"
+                text: Format.duration(modelData)
                 color: telemetry.temporalWindowSeconds === modelData ? Theme.accent : Theme.textSecondary
                 font.family: Theme.fontMono
                 font.pixelSize: Theme.meta
@@ -72,9 +79,8 @@ ColumnLayout {
     }
 
     Text {
-        text: "Motor " + Number(telemetry.engineMs).toFixed(2) + " ms"
-              + (telemetry.engineDeferred ? "  ·  " + I18n.engineReduced : "")
-              + "  ·  Lua " + Number(telemetry.diagnosticStats.totalMs || 0).toFixed(2) + " ms"
+        visible: telemetry.engineDeferred
+        text: qsTr("Análise reduzida")
         color: Theme.textSecondary
         font.family: Theme.fontMono
         font.pixelSize: 11
@@ -90,7 +96,7 @@ ColumnLayout {
             RowLayout {
                 Layout.fillWidth: true
                 Text {
-                    text: modelData.label
+                    text: root.name(modelData.id)
                     color: Theme.textSecondary
                     font.family: Theme.fontMono
                     font.pixelSize: 11
@@ -102,8 +108,8 @@ ColumnLayout {
                         if (v === undefined || v === null)
                             return "—"
                         if (modelData.unit === "B/s")
-                            return (v / (1024 * 1024)).toFixed(1) + " MiB/s"
-                        return Number(v).toFixed(1) + (modelData.unit ? " " + modelData.unit : "")
+                            return Format.rate(v)
+                        return Format.measure(v, modelData.unit)
                     }
                     color: Theme.text
                     font.family: Theme.fontMono
@@ -146,7 +152,7 @@ ColumnLayout {
         Repeater {
             model: telemetry.temporalTracks
             Text {
-                text: modelData.label
+                text: root.name(modelData.id)
                 color: modelData.selected ? Theme.accent : Theme.textSecondary
                 font.family: Theme.fontMono
                 font.pixelSize: 11
@@ -163,11 +169,11 @@ ColumnLayout {
         model: telemetry.temporalStats
         Text {
             visible: modelData.sufficient
-            text: modelData.id + "  n=" + modelData.n
-                  + "  μ=" + Number(modelData.mean).toFixed(1)
-                  + "  P50=" + Number(modelData.median).toFixed(1)
-                  + (modelData.p95Valid ? "  P95=" + Number(modelData.p95).toFixed(1) : "  P95=insuf.")
-                  + (modelData.p99Valid ? "  P99=" + Number(modelData.p99).toFixed(1) : "")
+            text: qsTr("%1 · %2 amostras · Média %3 · P50 %4 · P95 %5 · P99 %6")
+                  .arg(root.name(modelData.id)).arg(Format.number(modelData.n, 0))
+                  .arg(Format.number(modelData.mean)).arg(Format.number(modelData.median))
+                  .arg(modelData.p95Valid ? Format.number(modelData.p95) : "—")
+                  .arg(modelData.p99Valid ? Format.number(modelData.p99) : "—")
             color: Theme.textSecondary
             font.family: Theme.fontMono
             font.pixelSize: 11
@@ -179,11 +185,15 @@ ColumnLayout {
     Repeater {
         model: telemetry.temporalCorrelations
         Text {
-            text: modelData.valid
-                  ? modelData.a + " × " + modelData.b + "  r=" + Number(modelData.pearson).toFixed(2)
-                    + "  ρ=" + Number(modelData.spearman).toFixed(2)
-                    + "  lag=" + modelData.lag + "  n=" + modelData.pairs
-                  : modelData.a + " × " + modelData.b + "  " + (modelData.reason || "sem correlação")
+            text: root.name(modelData.a) + " × " + root.name(modelData.b) + " · "
+                  + (modelData.valid
+                     ? qsTr("r %1 · ρ %2 · Defasagem %3 · %4 pares")
+                       .arg(Format.number(modelData.pearson, 2)).arg(Format.number(modelData.spearman, 2))
+                       .arg(Format.number(modelData.lag, 0)).arg(Format.number(modelData.pairs, 0))
+                     : qsTr("Inconclusivo"))
+            HoverHandler { id: correlationHover }
+            ToolTip.visible: correlationHover.hovered
+            ToolTip.text: modelData.valid ? qsTr("Correlação não implica causalidade.") : (modelData.reason || qsTr("Amostras insuficientes."))
             color: Theme.textSecondary
             font.family: Theme.fontMono
             font.pixelSize: 11
@@ -195,8 +205,8 @@ ColumnLayout {
     Repeater {
         model: telemetry.temporalEvents
         Text {
-            text: (modelData.active ? "● " : "○ ") + modelData.type + "  " + modelData.metric
-                  + "  " + Number(modelData.observed).toFixed(1)
+            text: (modelData.active ? "● " : "○ ") + (({peak: qsTr("Pico"), drop: qsTr("Queda"), sustained: qsTr("Alteração sustentada")})[modelData.type] || qsTr("Evento")) + " · " + root.name(modelData.metric)
+                  + "  " + Format.number(modelData.observed)
             color: modelData.active ? Theme.accent : Theme.textSecondary
             font.family: Theme.fontMono
             font.pixelSize: 11

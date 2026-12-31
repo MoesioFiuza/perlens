@@ -26,13 +26,6 @@ Item {
                 font.pixelSize: 28
                 font.weight: Font.DemiBold
             }
-            Text {
-                text: appSubtitle
-                color: Theme.textSecondary
-                font.family: Theme.fontUi
-                font.pixelSize: 11
-                font.letterSpacing: 0.8
-            }
         }
 
         Item { Layout.fillWidth: true }

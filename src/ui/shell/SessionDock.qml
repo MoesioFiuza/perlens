@@ -1,10 +1,13 @@
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Controls
 import PerfLens
 
 Item {
     id: root
     implicitWidth: row.implicitWidth + Theme.space16
+                   + (status.visible ? status.implicitWidth + Theme.space8 : 0)
+                   + (operation.visible ? operation.implicitWidth + Theme.space8 : 0)
     implicitHeight: 40
 
     readonly property string recState: session.recorderState
@@ -15,15 +18,11 @@ Item {
     readonly property bool capturing: recording || paused || finishing
     readonly property bool idle: !capturing && !replaying
     readonly property bool canRecord: session.exclusive
-    readonly property string captureReason: {
-        const a = session.lastError || ""
-        if (a.length)
-            return a
-        if (root.canRecord)
-            return ""
-        const b = (session.persistStats && session.persistStats.lastError) || ""
-        return b.length ? b : I18n.recordUnavailable
-    }
+    readonly property string storage: session.storageState
+    readonly property string restriction: storage === "update" ? qsTr("Atualização pendente")
+        : storage === "locked" ? I18n.readOnly
+        : storage === "newer" ? qsTr("Banco incompatível")
+        : storage === "error" ? qsTr("Falha no banco") : ""
 
     function clockText() {
         const ns = root.replaying ? session.replayCursor : session.recordingElapsedNs
@@ -37,7 +36,10 @@ Item {
 
     ShapeFrame {
         id: frame
-        anchors.fill: parent
+        anchors.left: parent.left
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        width: row.implicitWidth + Theme.space16
         cut: 8
         fill: Theme.surface
         stroke: root.recording ? Theme.accent : Theme.structure
@@ -64,7 +66,10 @@ Item {
             Text {
                 visible: root.idle
                 anchors.verticalCenter: parent.verticalCenter
-                text: telemetry.demonstration ? I18n.originDemo : I18n.liveOn
+                text: telemetry.collectionPaused ? I18n.collectionPaused
+                    : telemetry.demonstration ? I18n.originDemo
+                    : telemetry.collectionState === "live" ? I18n.liveOn
+                    : telemetry.collectionState === "not-implemented" ? I18n.unavailable : qsTr("Iniciando")
                 color: Theme.textSecondary
                 font.family: Theme.fontMono
                 font.pixelSize: 11
@@ -76,7 +81,7 @@ Item {
                 visible: root.recording || root.paused || root.finishing || root.replaying
                 anchors.verticalCenter: parent.verticalCenter
                 text: root.recording ? I18n.rec
-                      : (root.paused ? I18n.pauseRec
+                      : (root.paused ? qsTr("Pausado")
                       : (root.finishing ? I18n.finalizing : I18n.replay))
                 color: root.recording ? Theme.accent : Theme.text
                 font.family: Theme.fontMono
@@ -96,18 +101,8 @@ Item {
                 width: 88
             }
 
-            Text {
-                visible: root.idle && root.captureReason.length > 0
-                anchors.verticalCenter: parent.verticalCenter
-                text: root.captureReason
-                color: Theme.accent
-                font.family: Theme.fontMono
-                font.pixelSize: 10
-                font.letterSpacing: 0.4
-                elide: Text.ElideRight
-                width: Math.min(implicitWidth, 280)
-            }
             GeometricButton {
+                objectName: "sessionRecord"
                 visible: root.idle
                 compact: true
                 text: I18n.record
@@ -134,5 +129,92 @@ Item {
                 onActivated: commands.execute("capture.marker")
             }
         }
+    }
+    GeometricButton {
+        id: status
+        objectName: "sessionStorageStatus"
+        anchors.left: frame.right
+        anchors.leftMargin: Theme.space8
+        anchors.verticalCenter: frame.verticalCenter
+        visible: root.restriction.length > 0
+        compact: true
+        text: root.restriction
+        outline: root.storage === "error" ? Theme.accent : Theme.warning
+        foreground: outline
+        onActivated: { details.operation = false; details.open() }
+    }
+
+    GeometricButton {
+        id: operation
+        anchors.left: status.visible ? status.right : frame.right
+        anchors.leftMargin: Theme.space8
+        anchors.verticalCenter: frame.verticalCenter
+        visible: session.operationFailed
+        compact: true
+        text: qsTr("Falha na sessão")
+        outline: Theme.accent
+        foreground: outline
+        onActivated: { details.operation = true; details.open() }
+    }
+
+    Popup {
+        id: details
+        property bool operation: false
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(440, parent.width - Theme.space32)
+        implicitHeight: detailsBody.implicitHeight + topPadding + bottomPadding
+        modal: true
+        focus: true
+        padding: Theme.space16
+        background: ShapeFrame {
+            fill: Theme.surface
+            stroke: details.operation || root.storage === "error" ? Theme.accent : Theme.warning
+        }
+        contentItem: ColumnLayout {
+            id: detailsBody
+            spacing: Theme.space12
+            Text {
+                text: details.operation ? operation.text : root.restriction
+                color: Theme.text
+                font.family: Theme.fontDisplay
+                font.pixelSize: Theme.subtitle
+            }
+            Text {
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                color: Theme.text
+                font.family: Theme.fontUi
+                font.pixelSize: Theme.body
+                text: details.operation ? qsTr("A operação não foi concluída. Consulte o log para identificar a falha.")
+                    : root.storage === "update" ? qsTr("O banco de sessões está em uma versão anterior. Novas gravações, edições e associações estão bloqueadas. Atualize o banco com backup antes de gravar.")
+                    : root.storage === "locked" ? qsTr("Outra instância está usando o banco. Feche-a e reabra o PerfLens para gravar.")
+                    : root.storage === "newer" ? qsTr("O banco foi gravado por uma versão mais recente. Abra-o com uma versão compatível do PerfLens.")
+                    : qsTr("Não foi possível habilitar a gravação. Consulte o log antes de tentar novamente.")
+            }
+            Text {
+                visible: technical.visible && technical.checked
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                color: Theme.textSecondary
+                font.family: Theme.fontMono
+                font.pixelSize: Theme.meta
+                text: qsTr("Schema %1 → %2\nAtualização manual após aprovação: perflens --migrate-sessions").arg(session.storageSchema).arg(session.requiredSchema)
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                GeometricButton {
+                    id: technical
+                    objectName: "sessionStorageTechnical"
+                    visible: root.storage === "update" && !details.operation
+                    compact: true
+                    text: checked ? qsTr("Ocultar detalhes") : qsTr("Detalhes técnicos")
+                    onActivated: checked = !checked
+                }
+                Item { Layout.fillWidth: true }
+                GeometricButton { text: I18n.close; compact: true; onActivated: details.close() }
+            }
+        }
+        onClosed: technical.checked = false
     }
 }

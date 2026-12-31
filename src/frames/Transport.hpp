@@ -44,7 +44,7 @@ inline bool address(std::string_view path, sockaddr_un& addr) noexcept {
 }
 
 inline int connect_producer(const char* path) noexcept {
-    if (!path) return -1;
+    if (!path || !*path) return -1;
     sockaddr_un addr{};
     if (!address(path, addr)) return -1;
     struct stat s{};

@@ -3,6 +3,7 @@ import QtQuick.Controls
 import QtQuick.Dialogs
 import QtQuick.Layouts
 import PerfLens
+import "../Format.js" as Format
 
 Item {
     id: root
@@ -11,7 +12,7 @@ Item {
 
     property bool confirmDelete: false
     property string findText: ""
-    property bool docsOpen: true
+    property bool docsOpen: false
     property int bottomTab: 0
     property string libFilter: ""
     property bool consoleCollapsed: false
@@ -86,7 +87,7 @@ Item {
             GeometricButton { text: I18n.validate; compact: true; enabled: !luaStudio.evalBusy; onActivated: luaStudio.validate() }
             GeometricButton { text: I18n.run; compact: true; enabled: !luaStudio.evalBusy; onActivated: luaStudio.runManual() }
             GeometricButton { text: I18n.historical; compact: true; enabled: !luaStudio.evalBusy; onActivated: luaStudio.runHistorical() }
-            GeometricButton { text: I18n.cancel; compact: true; onActivated: luaStudio.cancel() }
+            GeometricButton { text: I18n.cancel; compact: true; enabled: luaStudio.evalBusy; onActivated: luaStudio.cancel() }
             GeometricButton { text: I18n.close; compact: true; onActivated: luaStudio.open = false }
         }
 
@@ -119,7 +120,7 @@ Item {
                 text: (luaStudio.dirty ? "● " : "") + (luaStudio.currentId || I18n.noScript)
                       + (luaStudio.readOnly ? "  ·  " + I18n.readOnly : "")
                       + (luaStudio.breakerTripped ? "  ·  " + I18n.breaker : "")
-                      + "  ·  " + luaStudio.dataSource
+
                 color: luaStudio.dirty || luaStudio.breakerTripped ? Theme.accent : Theme.textSecondary
                 font.family: Theme.fontMono
                 font.pixelSize: Theme.meta
@@ -254,11 +255,12 @@ Item {
                                 TextField {
                                     id: findField
                                     Layout.preferredWidth: 180
-                                    placeholderText: I18n.search
+                                    placeholderText: qsTr("Buscar no script")
                                     color: Theme.text
                                     font.family: Theme.fontMono
                                     font.pixelSize: 12
-                                    background: Rectangle { color: "#121212"; border.color: Theme.structure }
+                                    placeholderTextColor: Theme.textSecondary
+                                    background: Rectangle { color: Theme.surface; border.color: Theme.structure }
                                     onAccepted: {
                                         const i = editor.text.indexOf(text, editor.cursorPosition)
                                         if (i >= 0) editor.cursorPosition = i + text.length
@@ -270,56 +272,62 @@ Item {
                                     onActivated: luaStudio.editorFollowTheme = !luaStudio.editorFollowTheme
                                 }
                             }
-                            RowLayout {
+                            Rectangle {
                                 Layout.fillWidth: true
                                 Layout.fillHeight: true
-                                spacing: 0
-                                Text {
-                                    width: 36
-                                    Layout.fillHeight: true
-                                    color: "#666"
-                                    font.family: Theme.fontMono
-                                    font.pixelSize: 12
-                                    text: {
-                                        const n = editor.text.split("\n").length
-                                        let s = ""
-                                        for (let i = 1; i <= n; ++i) s += i + "\n"
-                                        return s
+                                color: luaStudio.editorFollowTheme ? Theme.surface : "#141414"
+                                Flickable {
+                                    id: codeView
+                                    anchors.fill: parent
+                                    clip: true
+                                    contentWidth: Math.max(width, gutter.width + editor.contentWidth + editor.leftPadding + editor.rightPadding)
+                                    contentHeight: Math.max(height, editor.contentHeight + editor.topPadding + editor.bottomPadding)
+                                    boundsBehavior: Flickable.StopAtBounds
+                                    ScrollBar.vertical: ScrollBar {}
+                                    ScrollBar.horizontal: ScrollBar {}
+                                    Text {
+                                        id: gutter
+                                        width: 40
+                                        y: editor.topPadding
+                                        rightPadding: 8
+                                        horizontalAlignment: Text.AlignRight
+                                        color: luaStudio.editorFollowTheme ? Theme.textSecondary : "#A39E96"
+                                        font: editor.font
+                                        text: Array.from({length: editor.text.split("\n").length}, (_, i) => i + 1).join("\n")
                                     }
-                                }
-                                TextArea {
-                                    id: editor
-                                    Layout.fillWidth: true
-                                    Layout.fillHeight: true
-                                    readOnly: root.editorLocked
-                                    wrapMode: TextEdit.NoWrap
-                                    selectByMouse: true
-                                    persistentSelection: true
-                                    color: luaStudio.editorFollowTheme ? Theme.text : "#E8E4DC"
-                                    palette.text: color
-                                    palette.base: luaStudio.editorFollowTheme ? Theme.surface : "#141414"
-                                    font.family: Theme.fontMono
-                                    font.pixelSize: 13
-                                    background: Rectangle { color: luaStudio.editorFollowTheme ? Theme.surface : "#141414" }
-                                    onTextChanged: if (!luaStudio.readOnly && text !== luaStudio.source) luaStudio.source = text
-                                    Keys.onPressed: (e) => {
-                                        if (e.key === Qt.Key_Tab) {
-                                            insert(cursorPosition, "  ")
-                                            e.accepted = true
+                                    TextArea {
+                                        id: editor
+                                        x: gutter.width
+                                        width: codeView.contentWidth - gutter.width
+                                        height: codeView.contentHeight
+                                        readOnly: root.editorLocked
+                                        wrapMode: TextEdit.NoWrap
+                                        selectByMouse: true
+                                        persistentSelection: true
+                                        color: luaStudio.editorFollowTheme ? Theme.text : "#E8E4DC"
+                                        font.family: Theme.fontMono
+                                        font.pixelSize: 13
+                                        background: null
+                                        onTextChanged: if (!luaStudio.readOnly && text !== luaStudio.source) luaStudio.source = text
+                                        onCursorRectangleChanged: {
+                                            if (!activeFocus) return
+                                            const rect = cursorRectangle
+                                            codeView.contentY = Math.max(0, Math.min(rect.y,
+                                                Math.max(codeView.contentY, rect.y + rect.height - codeView.height)))
+                                            codeView.contentX = Math.max(0, Math.min(x + rect.x,
+                                                Math.max(codeView.contentX, x + rect.x + rect.width - codeView.width)))
                                         }
-                                    }
-                                    LuaHighlighter {
-                                        document: editor.textDocument
-                                        followTheme: luaStudio.editorFollowTheme
-                                        textColor: editor.color
-                                    }
-                                    Rectangle {
-                                        visible: editor.activeFocus
-                                        width: parent.width
-                                        height: 16
-                                        y: editor.cursorRectangle.y
-                                        color: "#22E85D4C"
-                                        z: -1
+                                        Keys.onPressed: (e) => {
+                                            if (e.key === Qt.Key_Tab && !readOnly) {
+                                                insert(cursorPosition, "  ")
+                                                e.accepted = true
+                                            }
+                                        }
+                                        LuaHighlighter {
+                                            document: editor.textDocument
+                                            followTheme: luaStudio.editorFollowTheme
+                                            textColor: editor.color
+                                        }
                                     }
                                 }
                             }
@@ -400,31 +408,42 @@ Item {
                 }
 
                 ShapeFrame {
-                    SplitView.preferredHeight: root.consoleCollapsed ? 36 : 180
-                    SplitView.minimumHeight: 36
+                    SplitView.preferredHeight: root.consoleCollapsed ? consoleHeader.implicitHeight + 16 : 180
+                    SplitView.minimumHeight: consoleHeader.implicitHeight + 16
                     ColumnLayout {
                         anchors.fill: parent
-                        anchors.margins: 8
+                        anchors.margins: Theme.space8
                         spacing: Theme.space8
-                        RowLayout {
-                            spacing: Theme.space16
-                            Repeater {
-                                model: [I18n.consoleLabel, I18n.results, I18n.evidence, I18n.history]
-                                Text {
-                                    text: modelData
-                                    color: root.bottomTab === index ? Theme.accent : Theme.textSecondary
-                                    font.family: Theme.fontMono
-                                    font.pixelSize: 11
-                                    font.letterSpacing: 0.8
-                                    MouseArea { anchors.fill: parent; onClicked: root.bottomTab = index }
+                        Flow {
+                            id: consoleHeader
+                            Layout.fillWidth: true
+                            spacing: Theme.space8
+                            Row {
+                                height: 32
+                                spacing: Theme.space12
+                                Repeater {
+                                    model: [I18n.consoleLabel, I18n.results, I18n.evidence, I18n.history]
+                                    Text {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: modelData
+                                        color: root.bottomTab === index ? Theme.accent : Theme.textSecondary
+                                        font.family: Theme.fontMono
+                                        font.pixelSize: Theme.meta
+                                        Accessible.role: Accessible.PageTab
+                                        Accessible.name: text
+                                        Accessible.onPressAction: root.bottomTab = index
+                                        activeFocusOnTab: true
+                                        Keys.onReturnPressed: root.bottomTab = index
+                                        Keys.onSpacePressed: root.bottomTab = index
+                                        MouseArea { anchors.fill: parent; onClicked: root.bottomTab = index }
+                                    }
                                 }
                             }
-                            Item { Layout.fillWidth: true }
                             GeometricButton { text: I18n.copy; compact: true; onActivated: luaStudio.copyConsole() }
                             GeometricButton { text: I18n.clear; compact: true; onActivated: luaStudio.clearConsole() }
                             GeometricButton { text: I18n.docs; compact: true; onActivated: root.docsOpen = !root.docsOpen }
                             GeometricButton {
-                                text: root.consoleCollapsed ? I18n.expandConsole : I18n.collapseConsole
+                                text: root.consoleCollapsed ? qsTr("Expandir") : qsTr("Recolher")
                                 compact: true
                                 onActivated: root.consoleCollapsed = !root.consoleCollapsed
                             }
@@ -452,7 +471,8 @@ Item {
                             model: luaStudio.derivedMetrics
                             delegate: Text {
                                 width: ListView.view.width
-                                text: modelData.id + "  " + Number(modelData.value).toFixed(3) + " " + (modelData.unit || "")
+                                text: Format.metricName(modelData.id, modelData.name || qsTr("Métrica do script"))
+                                      + "  " + Format.measure(modelData.value, modelData.unit, 3)
                                 color: Theme.text
                                 font.family: Theme.fontMono
                                 font.pixelSize: 11
@@ -501,21 +521,22 @@ Item {
             }
         }
 
-        RowLayout {
+        CollapsibleSection {
+            title: qsTr("Execução")
             Layout.fillWidth: true
-            spacing: Theme.space12
+            expanded: false
             Text {
-                text: "CPU " + Number(luaStudio.runtime.mainCpu || 0).toFixed(1)
-                      + " %  RSS " + Math.round((luaStudio.runtime.mainRss || 0) / 1048576) + " MiB"
-                      + "  worker " + Math.round((luaStudio.runtime.workerRss || 0) / 1048576) + " MiB"
-                      + "  spawn " + Number(luaStudio.runtime.spawnMs || 0).toFixed(1) + " ms"
-                      + "  IPC " + Number(luaStudio.runtime.ipcMs || 0).toFixed(1) + " ms"
-                      + "  eval " + Number(luaStudio.runtime.evalMs || 0).toFixed(2) + " ms"
+                width: parent.width
+                wrapMode: Text.WordWrap
+                text: qsTr("CPU %1 · Memória %2 · Processo isolado %3 · IPC %4 · Execução %5")
+                      .arg(Format.measure(luaStudio.runtime.mainCpu, "%"))
+                      .arg(Format.bytes(luaStudio.runtime.mainRss))
+                      .arg(Format.bytes(luaStudio.runtime.workerRss))
+                      .arg(Format.measure(luaStudio.runtime.ipcMs, "ms", 2))
+                      .arg(Format.measure(luaStudio.runtime.evalMs, "ms", 2))
                 color: Theme.textSecondary
                 font.family: Theme.fontMono
-                font.pixelSize: 11
-                Layout.fillWidth: true
-                wrapMode: Text.WordWrap
+                font.pixelSize: Theme.meta
             }
         }
 
@@ -523,14 +544,18 @@ Item {
             Layout.fillWidth: true
             spacing: Theme.space8
             ComboBox {
-                model: ["live", "demo", "session", "window"]
-                currentIndex: Math.max(0, model.indexOf(luaStudio.dataSource))
-                onActivated: luaStudio.dataSource = model[currentIndex]
+                model: [{id: "live", label: I18n.live}, {id: "demo", label: I18n.demonstration},
+                        {id: "session", label: qsTr("Sessão")}, {id: "window", label: qsTr("Janela atual")}]
+                textRole: "label"
+                valueRole: "id"
+                currentIndex: Math.max(0, indexOfValue(luaStudio.dataSource))
+                onActivated: luaStudio.dataSource = currentValue
                 font.family: Theme.fontMono
                 font.pixelSize: 11
             }
             TextField {
-                placeholderText: "session"
+                visible: luaStudio.dataSource === "session"
+                placeholderText: qsTr("ID da sessão")
                 text: luaStudio.sessionId
                 onEditingFinished: luaStudio.sessionId = text
                 font.family: Theme.fontMono

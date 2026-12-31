@@ -1,6 +1,7 @@
 #include "FrameTraceModel.hpp"
 #include "SessionController.hpp"
 #include "TelemetryController.hpp"
+#include "core/time/MonotonicClock.hpp"
 #include "frames/ExactAnalytics.hpp"
 #include "frames/Investigate.hpp"
 
@@ -215,6 +216,7 @@ QVariantMap packInvestigation(const perflens::frames::InvestigationResult& r, co
         assoc.push_back(QVariantMap{{"a", QString::fromStdString(a.metric_a)},
             {"b", QString::fromStdString(a.metric_b)}, {"pearson", a.pearson}, {"spearman", a.spearman},
             {"pairs", qulonglong(a.pairs)}, {"valid", a.valid}, {"lag", a.lag_steps},
+            {"lagSeconds", a.lag_seconds}, {"coverage", a.coverage},
             {"reason", QString::fromStdString(a.reason)},
             {"limitation", QString::fromStdString(a.limitation)}});
     }
@@ -235,7 +237,7 @@ QVariantMap packInvestigation(const perflens::frames::InvestigationResult& r, co
             {"charts", charts}, {"associations", assoc}, {"limitations", limits},
             {"process", process}, {"series", series}, {"visible", visible},
             {"domainStart", qlonglong(r.before_start)}, {"domainEnd", qlonglong(r.after_end)},
-            {"origin", qulonglong(r.origin_ns)}};
+            {"origin", qulonglong(r.origin_ns)}, {"costMs", r.cost_ms}};
 }
 
 constexpr const char* kInvMetrics[] = {
@@ -268,13 +270,16 @@ QVariantMap FrameTraceModel::launcher() const {
     out.insert("supported", true);
     if (auto* capture = sessions_.frameCapture()) {
         const auto socket = QString::fromStdString(capture->socket_path());
-        const auto prefix = "PERFLENS_FRAME_SOCKET=" + quote(socket) + " ";
         out.insert("socket", socket);
-        if (QFileInfo(path).isExecutable()) {
-            out.insert("native", prefix + quote(path) + " '/caminho/do/aplicativo'");
-            out.insert("steam", prefix + quote(path) + " %command%");
+        const auto run = QStandardPaths::findExecutable("perflens-run");
+        const auto launcher = run.isEmpty() ? path : run;
+        out.insert("launcher", launcher);
+        out.insert("stable", !run.isEmpty());
+        if (QFileInfo(launcher).isExecutable()) {
+            out.insert("native", quote(launcher) + " '/caminho/do/aplicativo'");
+            out.insert("steam", quote(launcher) + " %command%");
             if (!QStandardPaths::findExecutable("gamemoderun").isEmpty())
-                out.insert("gameMode", prefix + "gamemoderun " + quote(path) + " %command%");
+                out.insert("gameMode", quote(launcher) + " gamemoderun %command%");
         }
     }
 #endif
@@ -362,7 +367,7 @@ void FrameTraceModel::tick() {
                 }
             }
         } catch (const std::exception&) {
-            view_ = {{"state", tr("Não foi possível concluir a consulta de frames.")}};
+            view_ = {{"state", tr("Falha na consulta")}};
         }
         emit changed();
     }
@@ -453,7 +458,7 @@ void FrameTraceModel::submit() {
                     out.view.insert("streamState", data.series.ended ? tr("Encerrado") :
                         data.series.inactive ? tr("Inativo") : tr("Observado"));
                     finish(degraded ? tr("Captura degradada") : data.series.ended
-                        ? tr("Encerrada") : data.series.inactive ? tr("Sem chamadas recentes")
+                        ? tr("Encerrada") : data.series.inactive ? tr("Sem atividade")
                         : tr("Captura"), {from,to},
                         degraded ? "degraded" : data.series.ended ? "ended"
                         : data.series.inactive ? "quiet" : "capture");
@@ -465,7 +470,7 @@ void FrameTraceModel::submit() {
                 return out;
             }
 #endif
-            finish(captureError.isEmpty() ? tr("Captura desativada") : tr("Receiver indisponível"), {},
+            finish(captureError.isEmpty() ? tr("Captura desativada") : tr("Receptor indisponível"), {},
                    captureError.isEmpty() ? "disabled" : "unavailable");
             return out;
         }
@@ -862,7 +867,9 @@ void FrameTraceModel::runInvestigation() {
         }
         const auto newest = q.frames.empty() ? q.event.end : q.frames.back().end_ns;
         q.future_complete = newest >= q.event.end + std::uint64_t(window) * second;
-        q.clocks_aligned = true;
+        const auto clocks = perflens::core::check_clock_domain();
+        q.clocks_aligned = clocks.same_domain;
+        q.clock_note = clocks.note;
         if (flag->load()) return {};
         auto packed = packInvestigation(perflens::frames::investigate(q), visible);
         packed.insert("scene", demo ? QString::fromStdString(demo_scene_for(kind, q.event.start)) : QString());

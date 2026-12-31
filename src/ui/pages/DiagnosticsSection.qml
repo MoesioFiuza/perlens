@@ -71,9 +71,9 @@ ColumnLayout {
     }
 
     Text {
-        text: "Lua " + Number(telemetry.diagnosticStats.totalMs || 0).toFixed(2) + " ms"
-              + (telemetry.diagnosticStats.deferred ? "  ·  " + I18n.engineReduced : "")
-              + (telemetry.diagnosticStats.failed ? "  ·  " + telemetry.diagnosticStats.failed : "")
+        visible: telemetry.diagnosticStats.deferred || telemetry.diagnosticStats.failed > 0
+        text: telemetry.diagnosticStats.failed > 0 ? qsTr("Falha em %n regra(s)", "", telemetry.diagnosticStats.failed)
+                                                    : qsTr("Análise reduzida")
         color: Theme.textSecondary
         font.family: Theme.fontMono
         font.pixelSize: 11

@@ -28,6 +28,13 @@ std::string read_trimmed(const std::string& path) {
     return std::string(linuxos::trim(*text));
 }
 
+void replay_cached(core::TelemetrySnapshot& snapshot, const std::vector<core::MetricSample>& cached) {
+    for (auto sample : cached) {
+        sample.freshness = core::ObservationFreshness::Reused;
+        snapshot.samples.insert_or_assign(sample.id, std::move(sample));
+    }
+}
+
 } // namespace
 
 void GpuCollector::discover() {
@@ -70,10 +77,26 @@ void GpuCollector::discover() {
     discovered_ = true;
 }
 
+void GpuCollector::replay_util(core::TelemetrySnapshot& snapshot) {
+    replay_cached(snapshot, last_util_);
+}
+
+void GpuCollector::replay_memory(core::TelemetrySnapshot& snapshot) {
+    replay_cached(snapshot, last_memory_);
+}
+
+void GpuCollector::replay_thermal(core::TelemetrySnapshot& snapshot) {
+    replay_cached(snapshot, last_thermal_);
+}
+
 void GpuCollector::collect(core::TelemetrySnapshot& snapshot) {
     const auto mono = snapshot.monotonic_ts;
     const auto wall = snapshot.wall_ts;
-    const auto put = [&](core::MetricSample sample) { snapshot.samples.insert_or_assign(sample.id, std::move(sample)); };
+    last_util_.clear();
+    const auto put = [&](core::MetricSample sample) {
+        last_util_.push_back(sample);
+        snapshot.samples.insert_or_assign(sample.id, std::move(sample));
+    };
 
     if (!discovered_) {
         discover();
@@ -82,12 +105,9 @@ void GpuCollector::collect(core::TelemetrySnapshot& snapshot) {
     if (devices_.empty()) {
         put(make_unavailable("gpu.utilization", "%", "collector.gpu", "Nenhum dispositivo DRM encontrado",
                              core::MetricStatus::Unavailable, mono, wall));
-        put(make_unavailable("vram.used_ratio", "%", "collector.gpu", "Nenhum dispositivo DRM encontrado",
-                             core::MetricStatus::Unavailable, mono, wall));
         return;
     }
 
-    // Preferir AMDGPU; caso contrário, o primeiro cartão PCI.
     const Device* primary = nullptr;
     for (const auto& device : devices_) {
         if (device.driver == "amdgpu") {
@@ -99,13 +119,11 @@ void GpuCollector::collect(core::TelemetrySnapshot& snapshot) {
         primary = &devices_.front();
     }
 
-    int gpu_index = 0;
     for (const auto& device : devices_) {
         core::HardwareDevice hw;
         hw.id = device.pci.empty() ? device.card : device.pci;
         hw.kind = "gpu";
-        const auto commercial =
-            linuxos::lookup_pci_device(device.vendor, device.device_id);
+        const auto commercial = linuxos::lookup_pci_device(device.vendor, device.device_id);
         if (!commercial.empty()) {
             hw.name = commercial;
         } else if (device.vendor == "0x1002") {
@@ -117,35 +135,54 @@ void GpuCollector::collect(core::TelemetrySnapshot& snapshot) {
         hw.driver = device.driver;
         hw.notes = device.pci.empty() ? device.card : device.pci + " · " + device.card;
         snapshot.devices.push_back(std::move(hw));
-        ++gpu_index;
-        (void)gpu_index;
     }
 
     const auto& gpu = *primary;
     const auto base = "/sys/class/drm/" + gpu.card + "/device/";
     const bool amd = gpu.driver == "amdgpu";
-
-    auto emit_or_reason = [&](const std::string& id, const std::string& path, const std::string& unit,
-                              double scale, const std::string& missing) {
-        if (const auto value = read_number(path)) {
-            put(make_sample(id, *value * scale, unit, "collector.gpu", mono, wall));
-        } else {
-            put(make_unavailable(id, unit, "collector.gpu",
-                                 amd ? missing : "Interface não documentada para este driver",
-                                 amd ? core::MetricStatus::Unavailable : core::MetricStatus::Unsupported, mono,
-                                 wall));
-        }
-    };
-
-    emit_or_reason("gpu.utilization", base + "gpu_busy_percent", "%", 1.0,
-                   "gpu_busy_percent indisponível");
-
+    if (const auto value = read_number(base + "gpu_busy_percent")) {
+        put(make_sample("gpu.utilization", *value, "%", "collector.gpu", mono, wall));
+    } else {
+        put(make_unavailable("gpu.utilization", "%", "collector.gpu",
+                             amd ? "gpu_busy_percent indisponível" : "Interface não documentada para este driver",
+                             amd ? core::MetricStatus::Unavailable : core::MetricStatus::Unsupported, mono, wall));
+    }
     {
         auto ids = make_sample("gpu.pci.id", 1, "", "collector.gpu", mono, wall);
         ids.unavailable_reason = gpu.vendor + ":" + gpu.device_id;
         put(std::move(ids));
     }
+}
 
+void GpuCollector::collect_memory(core::TelemetrySnapshot& snapshot) {
+    const auto mono = snapshot.monotonic_ts;
+    const auto wall = snapshot.wall_ts;
+    last_memory_.clear();
+    const auto put = [&](core::MetricSample sample) {
+        last_memory_.push_back(sample);
+        snapshot.samples.insert_or_assign(sample.id, std::move(sample));
+    };
+    if (!discovered_) {
+        discover();
+    }
+    if (devices_.empty()) {
+        put(make_unavailable("vram.used_ratio", "%", "collector.gpu", "Nenhum dispositivo DRM encontrado",
+                             core::MetricStatus::Unavailable, mono, wall));
+        return;
+    }
+    const Device* primary = nullptr;
+    for (const auto& device : devices_) {
+        if (device.driver == "amdgpu") {
+            primary = &device;
+            break;
+        }
+    }
+    if (primary == nullptr) {
+        primary = &devices_.front();
+    }
+    const auto& gpu = *primary;
+    const auto base = "/sys/class/drm/" + gpu.card + "/device/";
+    const bool amd = gpu.driver == "amdgpu";
     const auto vram_total = read_number(base + "mem_info_vram_total");
     const auto vram_used = read_number(base + "mem_info_vram_used");
     if (vram_total && vram_used && *vram_total > 0.0) {
@@ -158,7 +195,6 @@ void GpuCollector::collect(core::TelemetrySnapshot& snapshot) {
         put(make_unavailable("vram.used_bytes", "B", "collector.gpu", "VRAM não exposta em sysfs",
                              core::MetricStatus::Unavailable, mono, wall));
     }
-
     const auto gtt_total = read_number(base + "mem_info_gtt_total");
     const auto gtt_used = read_number(base + "mem_info_gtt_used");
     if (gtt_total && gtt_used && *gtt_total > 0.0) {
@@ -167,10 +203,37 @@ void GpuCollector::collect(core::TelemetrySnapshot& snapshot) {
         put(make_sample("gtt.used_ratio", 100.0 * *gtt_used / *gtt_total, "%", "collector.gpu", mono, wall));
     } else {
         put(make_unavailable("gtt.used_ratio", "%", "collector.gpu", "GTT não exposto em sysfs",
-                             amd ? core::MetricStatus::Unavailable : core::MetricStatus::Unsupported, mono,
-                             wall));
+                             amd ? core::MetricStatus::Unavailable : core::MetricStatus::Unsupported, mono, wall));
     }
+}
 
+void GpuCollector::collect_thermal(core::TelemetrySnapshot& snapshot) {
+    const auto mono = snapshot.monotonic_ts;
+    const auto wall = snapshot.wall_ts;
+    last_thermal_.clear();
+    const auto put = [&](core::MetricSample sample) {
+        last_thermal_.push_back(sample);
+        snapshot.samples.insert_or_assign(sample.id, std::move(sample));
+    };
+    if (!discovered_) {
+        discover();
+    }
+    if (devices_.empty()) {
+        put(make_unavailable("gpu.temperature", "°C", "collector.gpu", "Nenhum dispositivo DRM encontrado",
+                             core::MetricStatus::Unavailable, mono, wall));
+        return;
+    }
+    const Device* primary = nullptr;
+    for (const auto& device : devices_) {
+        if (device.driver == "amdgpu") {
+            primary = &device;
+            break;
+        }
+    }
+    if (primary == nullptr) {
+        primary = &devices_.front();
+    }
+    const auto& gpu = *primary;
     if (!gpu.hwmon.empty()) {
         for (const auto& file : linuxos::list_directory(gpu.hwmon.c_str())) {
             if (file.rfind("temp", 0) != 0 || file.find("_input") == std::string::npos) {

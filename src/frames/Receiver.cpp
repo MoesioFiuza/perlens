@@ -1,7 +1,9 @@
 #include "Transport.hpp"
+#include "Endpoint.hpp"
 #include "Capture.hpp"
 #include "ExactAnalytics.hpp"
 #include "Registry.hpp"
+#include "core/time/MonotonicClock.hpp"
 #include "platform/linux/ThreadName.hpp"
 #include "sessions/Recorder.hpp"
 
@@ -36,28 +38,18 @@ volatile std::sig_atomic_t stopping = 0;
 void stop(int) { stopping = 1; }
 
 struct Runtime {
-    std::string dir, path;
+    CaptureBind bind;
+    std::string path;
     int fd{-1};
     bool open() {
-        const char* base = std::getenv("XDG_RUNTIME_DIR");
-        struct stat st{};
-        if (!base || *base != '/' || ::lstat(base, &st) || !S_ISDIR(st.st_mode)
-            || st.st_uid != ::geteuid() || (st.st_mode & 077)) return false;
-        dir = std::string(base) + "/perflens-frames-XXXXXX";
-        if (!::mkdtemp(dir.data())) { dir.clear(); return false; }
-        path = dir + "/capture";
-        sockaddr_un addr{};
-        if (!address(path, addr)) return false;
-        fd = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-        const int yes = 1;
-        return fd >= 0 && !::setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &yes, sizeof(yes))
-            && !::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr))
-            && !::chmod(path.c_str(), 0600);
+        std::string error;
+        return open(error);
     }
-    ~Runtime() {
-        if (fd >= 0) ::close(fd);
-        if (!path.empty()) ::unlink(path.c_str());
-        if (!dir.empty()) ::rmdir(dir.c_str());
+    bool open(std::string& error) {
+        if (!bind.open(error)) return false;
+        path = bind.path();
+        fd = bind.fd();
+        return true;
     }
 };
 
@@ -85,7 +77,7 @@ void timing(const char* label, const Distribution& d) {
                               << ' ' << label << "_p99_us=" << percentile(v, 99) / 1000.;
 }
 
-struct Producer { std::string application; bool ended{}; };
+struct Producer { std::string application; std::string app_id; bool ended{}; };
 struct Queue {
     std::uint64_t seq{}, last_ns{}, missing{}, duplicate{}, late{}, dropped{}, epoch{};
     std::deque<sessions::FrameObservation> recent;
@@ -159,6 +151,8 @@ struct Receiver {
     Registry registry;
     sessions::Recorder* recorder{};
     std::vector<sessions::FrameObservation> staging;
+    std::vector<ProcessKey> staged_processes;
+    std::optional<std::chrono::steady_clock::time_point> swept;
     std::set<pid_t> synthetic_pids;
     bool stage_frames{true};
     std::uint64_t stage_before_ns{std::numeric_limits<std::uint64_t>::max()};
@@ -170,7 +164,20 @@ struct Receiver {
     void flush() {
         if (staging.empty()) return;
         const auto count = staging.size();
-        if (!recorder->ingest_frames(std::exchange(staging, {}))) stage_rejected += count;
+        std::vector<sessions::ProducerRecord> origin;
+        for (const auto& key : std::exchange(staged_processes, {})) {
+            const auto it = producers.find(key);
+            if (it != producers.end())
+                origin.push_back({key.first, key.second, it->second.application, it->second.app_id});
+        }
+        if (!recorder->ingest_frames(std::exchange(staging, {}), std::move(origin))) stage_rejected += count;
+    }
+    // Limpeza de claims: no arranque e, depois, no máximo a cada dez minutos.
+    void sweep() {
+        const auto now = std::chrono::steady_clock::now();
+        if (swept && now - *swept < 10min) return;
+        swept = now;
+        sweep_claims();
     }
 
     void accept(const Present& p, const ucred& cred, std::uint64_t now) {
@@ -178,7 +185,7 @@ struct Receiver {
             || cred.pid <= 0 || p.pid != unsigned(cred.pid) || !p.process_start || !p.sequence
             || !p.instance || !p.device || !p.queue || !p.enter_ns || p.enter_ns > p.return_ns
             || p.return_ns > now || !p.target_count || p.target_count > max_targets
-            || (p.flags & ~(truncated | individual_results | timings_sampled))
+            || (p.flags & ~(truncated | individual_results | timings_sampled | reconnect))
             || p.dropped >= p.sequence || (!synthetic_pids.empty() && !synthetic_pids.contains(cred.pid))) {
             ++invalid; return;
         }
@@ -197,8 +204,12 @@ struct Receiver {
                 (void)std::fgets(comm, sizeof(comm), f);
                 std::fclose(f);
             }
+            if (auto* end = std::strchr(comm, '\n')) *end = 0;
             for (auto& c : comm) if (c && (c < 32 || c > 126)) c = '_';
-            producer = producers.emplace(process, Producer{comm}).first;
+            // Uma vez por produtor, nunca por frame.
+            sweep();
+            auto claim = resolve_app_claim(cred.pid);
+            producer = producers.emplace(process, Producer{comm, std::move(claim)}).first;
         }
         if (producer->second.ended) { ++invalid; return; }
         const QueueKey qk{process, p.instance, p.device, p.queue};
@@ -211,7 +222,7 @@ struct Receiver {
             else ++q.late;
             return;
         }
-        const bool missing = p.sequence - q.seq > 1;
+        const bool missing = (p.flags & reconnect) || p.sequence - q.seq > 1;
         const bool timing_valid = p.enter_ns > q.last_ns;
         if (missing || !timing_valid || (q.last_ns && p.enter_ns - q.last_ns > Registry::idle_ns)
             || (p.flags & truncated)) ++q.epoch;
@@ -240,6 +251,8 @@ struct Receiver {
         analysis_total_ns += analysis_ns;
         if (recorder && stage_frames && p.return_ns <= stage_before_ns) {
             staging.push_back({p, now, 0, quality});
+            if (std::ranges::find(staged_processes, process) == staged_processes.end())
+                staged_processes.push_back(process);
             peak_staging = std::max(peak_staging, std::uint64_t(staging.size()));
             if (staging.size() == 256) flush();
         }
@@ -621,8 +634,12 @@ perflens::frames::Capture::~Capture() {
 
 bool perflens::frames::Capture::start(std::string& error) {
     if (impl_->worker.joinable()) return true;
-    if (::geteuid() == 0 || !impl_->runtime.open()) {
-        error = "Captura de frames indisponível: XDG_RUNTIME_DIR privado e usuário não root são necessários";
+    if (::geteuid() == 0) {
+        error = "Captura recusada como root";
+        return false;
+    }
+    if (!impl_->runtime.open(error)) {
+        if (error.empty()) error = "Captura de frames indisponível: XDG_RUNTIME_DIR privado é necessário";
         return false;
     }
     impl_->worker = std::jthread([state = impl_.get()](std::stop_token stop) {
@@ -682,7 +699,8 @@ perflens::frames::TraceData perflens::frames::Capture::trace(const std::optional
     data.limited = r.registry.events_discarded != 0;
     for (const auto& [key, s] : r.registry.series) {
         const auto& p = r.producers.at(std::get<0>(key.first));
-        data.streams.push_back({key, p.application, s.first, s.last, s.count, s.covered, s.inactive, s.ended});
+        data.streams.push_back({key, p.app_id.empty() ? p.application : p.app_id + " · " + p.application,
+            s.first, s.last, s.count, s.covered, s.inactive, s.ended});
     }
     if (!selection || !r.registry.series.contains(*selection)) return data;
     data.series = r.registry.series.at(*selection);
@@ -703,15 +721,68 @@ int perflens::frames::receiver_cli(int argc, char** argv) {
     if (argc > 1 && std::string_view(argv[1]) == "--replay") return replay(argc, argv, false);
     if (argc > 1 && std::string_view(argv[1]) == "--replay-exact") return replay(argc, argv, true);
     const bool test = argc == 2 && std::string_view(argv[1]) == "--self-test";
+    const bool produce = argc >= 3 && std::string_view(argv[1]) == "--produce";
     const bool record = argc > 1 && std::string_view(argv[argc - 1]) == "--record";
     const int args = argc - record;
     int rate = 0, seconds = 3, nproducers = 1;
+    if (produce) {
+        if (!parse(argv[2], rate) || (argc >= 4 && !parse(argv[3], seconds)) || rate < 1 || rate > 360
+            || seconds < 1 || seconds > 1800) {
+            return 2;
+        }
+        const char* socket = std::getenv("PERFLENS_FRAME_SOCKET");
+        if (!socket || !*socket) {
+            std::cerr << "--produce requer PERFLENS_FRAME_SOCKET (ingestão já em execução).\n";
+            return 2;
+        }
+        if (::geteuid() == 0) {
+            return 2;
+        }
+        const auto clocks = perflens::core::check_clock_domain();
+        if (!clocks.same_domain) {
+            std::cerr << "CLOCK_MONOTONIC não coincide com steady_clock\n";
+            return 1;
+        }
+        const int fd = connect_producer(socket);
+        if (fd < 0) {
+            std::cerr << "Socket de ingestão recusado.\n";
+            return 1;
+        }
+        std::signal(SIGINT, stop);
+        std::signal(SIGTERM, stop);
+        std::signal(SIGPIPE, SIG_IGN);
+        unsigned sent_losses{};
+        const auto epoch = std::chrono::steady_clock::now();
+        Present p{};
+        p.pid = ::getpid();
+        p.process_start = process_start(p.pid);
+        p.instance = p.device = p.queue = p.targets[0].swapchain = 1;
+        p.target_count = 1;
+        p.flags = timings_sampled | individual_results;
+        for (int i = 0; i < rate * seconds && !stopping; ++i) {
+            std::this_thread::sleep_until(epoch + std::chrono::nanoseconds(i * 1'000'000'000ll / rate));
+            p.sequence = i + 1;
+            const auto c = monotonic_ns();
+            p.enter_ns = p.return_ns = monotonic_ns();
+            p.clock_cost_ns = p.enter_ns - c;
+            p.dropped = sent_losses;
+            const auto start = monotonic_ns();
+            if (!publish(fd, p)) {
+                ++sent_losses;
+            }
+            p.previous_send_ns = monotonic_ns() - start;
+        }
+        ::close(fd);
+        std::cout << "produce_sent=" << (rate * seconds) << " losses=" << sent_losses << "\n";
+        return sent_losses ? 1 : 0;
+    }
     if (args >= 3 && args <= 5 && std::string_view(argv[1]) == "--synthetic") {
         if (!parse(argv[2], rate) || (args >= 4 && !parse(argv[3], seconds))
             || (args == 5 && !parse(argv[4], nproducers)) || rate < 1 || rate > 360
             || seconds < 1 || seconds > 1800 || nproducers < 1 || nproducers > 8) return 2;
     } else if (args != 1 && !test) {
         std::cerr << "Uso: perflens-frame-receiver [--self-test | [--synthetic FPS [SEGUNDOS [PRODUTORES]]] [--record]"
+                     " | --produce FPS [SEGUNDOS]"
                      " | --replay DB SESSÃO [INÍCIO_NS FIM_NS [CURSOR]]\n"
                      " | --replay-exact DB SESSÃO PID STARTTIME INSTÂNCIA DISPOSITIVO FILA SWAPCHAIN [INÍCIO_NS FIM_NS]]\n";
         return 2;
@@ -730,12 +801,8 @@ int perflens::frames::receiver_cli(int argc, char** argv) {
     std::signal(SIGINT, stop);
     std::signal(SIGTERM, stop);
     std::signal(SIGPIPE, SIG_IGN);
-    const auto before = std::chrono::steady_clock::now().time_since_epoch();
-    const auto mono = monotonic_ns();
-    const auto after = std::chrono::steady_clock::now().time_since_epoch();
-    const auto ns = [](auto d) { return std::chrono::duration_cast<std::chrono::nanoseconds>(d).count(); };
-    const bool same_clock = ns(before) <= std::int64_t(mono) && std::int64_t(mono) <= ns(after);
-    if (!same_clock) {
+    const auto clocks = perflens::core::check_clock_domain();
+    if (!clocks.same_domain) {
         std::cerr << "CLOCK_MONOTONIC não coincide com steady_clock\n";
         return 1;
     }

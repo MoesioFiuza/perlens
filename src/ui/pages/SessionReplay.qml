@@ -5,7 +5,7 @@ import "../Format.js" as Format
 
 Item {
     anchors.fill: parent
-    Rectangle { anchors.fill: parent; color: Theme.background; opacity: 0.96 }
+    Rectangle { anchors.fill: parent; color: Theme.background }
 
     ColumnLayout {
         anchors.fill: parent
@@ -15,7 +15,7 @@ Item {
         RowLayout {
             Layout.fillWidth: true
             Text {
-                text: I18n.replay + "  ·  " + session.replayId
+                text: I18n.replay
                 color: Theme.text
                 font.family: Theme.fontDisplay
                 font.pixelSize: Theme.subtitle
@@ -78,7 +78,7 @@ Item {
             }
         }
         Text {
-            text: "Marcadores"
+            text: qsTr("Marcadores")
             color: Theme.textSecondary
             font.family: Theme.fontMono
             font.pixelSize: Theme.meta
@@ -96,7 +96,7 @@ Item {
         Repeater {
             model: session.replayDiagnostics
             Text {
-                text: modelData.life + "  ·  " + modelData.title + " — " + modelData.observation
+                text: modelData.title + " — " + modelData.observation
                 color: Theme.textSecondary
                 wrapMode: Text.WordWrap
                 Layout.fillWidth: true

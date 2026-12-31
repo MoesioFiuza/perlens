@@ -2,6 +2,7 @@
 
 #include "Protocol.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <deque>
 #include <numeric>
@@ -35,19 +36,40 @@ inline double median_sorted(const auto& v) {
     const auto i = v.size() / 2;
     return (double(v[i]) + double(v[(v.size() - 1) / 2])) / 2;
 }
-inline Statistics summarize(std::vector<std::uint64_t> v) {
+template<class T>
+inline bool sort_observations(std::vector<T>& values, const std::atomic<bool>* cancel) {
+    if (!cancel) { std::ranges::sort(values); return true; }
+    constexpr std::size_t chunk = 16'384;
+    for (std::size_t i = 0; i < values.size(); i += chunk) {
+        if (cancel->load(std::memory_order_relaxed)) return false;
+        std::sort(values.begin() + i, values.begin() + std::min(values.size(), i + chunk));
+    }
+    for (std::size_t width = chunk; width < values.size(); width *= 2) {
+        for (std::size_t i = 0; i + width < values.size(); i += 2 * width) {
+            if (cancel->load(std::memory_order_relaxed)) return false;
+            std::inplace_merge(values.begin() + i, values.begin() + i + width,
+                               values.begin() + std::min(values.size(), i + 2 * width));
+        }
+    }
+    return !cancel->load(std::memory_order_relaxed);
+}
+inline Statistics summarize(std::vector<std::uint64_t> v, const std::atomic<bool>* cancel = nullptr,
+                            std::vector<std::uint64_t>* ordered = nullptr) {
     Statistics a;
     a.n = v.size();
     if (v.empty()) return a;
     Moments moments;
-    for (auto ns : v) moments.add(ns);
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        if (cancel && i % 4096 == 0 && cancel->load(std::memory_order_relaxed)) return {};
+        moments.add(v[i]);
+    }
     const auto n = v.size();
     a.mean = moments.mean;
     a.histogram = moments.histogram;
     if (a.mean > 0) a.fps = 1000 / a.mean;
     a.variance = moments.m2 / n;
     a.deviation = std::sqrt(std::max(0., a.variance));
-    std::ranges::sort(v);
+    if (!sort_observations(v, cancel)) return {};
     auto rank = [&](unsigned p) { return v[(n * p + 999) / 1000 - 1] / 1e6; };
     auto slow = [&](unsigned fraction) {
         const auto count = (n + fraction - 1) / fraction;
@@ -63,8 +85,9 @@ inline Statistics summarize(std::vector<std::uint64_t> v) {
     std::vector<double> deviations;
     deviations.reserve(n);
     for (auto x : v) deviations.push_back(std::abs(x / 1e6 - a.median));
-    std::ranges::sort(deviations);
+    if (!sort_observations(deviations, cancel)) return {};
     a.mad = median_sorted(deviations);
+    if (ordered) *ordered = std::move(v);
     return a;
 }
 

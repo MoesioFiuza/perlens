@@ -12,12 +12,16 @@ ColumnLayout {
 
     Text {
         text: (root.expanded ? "▾  " : "▸  ") + root.title
-        color: Theme.textSecondary
+        color: activeFocus ? Theme.focus : Theme.textSecondary
         font.family: Theme.fontMono
         font.pixelSize: Theme.meta
         font.letterSpacing: 1.2
         Accessible.role: Accessible.Button
         Accessible.name: root.title
+        Accessible.onPressAction: root.expanded = !root.expanded
+        activeFocusOnTab: true
+        Keys.onReturnPressed: root.expanded = !root.expanded
+        Keys.onSpacePressed: root.expanded = !root.expanded
         MouseArea {
             anchors.fill: parent
             cursorShape: Qt.PointingHandCursor

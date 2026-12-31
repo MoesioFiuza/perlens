@@ -1,0 +1,88 @@
+#pragma once
+
+#include "apps/Applications.hpp"
+#include "SessionController.hpp"
+
+#include <QObject>
+#include <QString>
+#include <QTimer>
+#include <QVariantList>
+#include <QVariantMap>
+#include <future>
+#include <mutex>
+#include <vector>
+
+class CaptureHubModel final : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(QVariantList applications READ applications NOTIFY applicationsChanged)
+    Q_PROPERTY(QVariantMap selected READ selected NOTIFY selectedChanged)
+    Q_PROPERTY(QString query READ query WRITE setQuery NOTIFY queryChanged)
+    Q_PROPERTY(bool showComponents READ showComponents WRITE setShowComponents NOTIFY showComponentsChanged)
+    Q_PROPERTY(int componentCount READ componentCount NOTIFY applicationsChanged)
+    Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
+    Q_PROPERTY(QString status READ status NOTIFY busyChanged)
+    Q_PROPERTY(QVariantMap receiver READ receiver NOTIFY receiverChanged)
+    Q_PROPERTY(QString copied READ copied NOTIFY copiedChanged)
+    Q_PROPERTY(QString launcherPath READ launcherPath NOTIFY receiverChanged)
+    Q_PROPERTY(bool launcherStable READ launcherStable NOTIFY receiverChanged)
+
+public:
+    explicit CaptureHubModel(SessionController& sessions, QObject* parent = nullptr);
+    ~CaptureHubModel() override;
+
+    QVariantList applications() const { return visible_; }
+    QVariantMap selected() const { return selected_; }
+    QString query() const { return query_; }
+    bool showComponents() const { return show_components_; }
+    void setShowComponents(bool on);
+    int componentCount() const { return components_; }
+    bool busy() const { return busy_; }
+    QString status() const { return status_; }
+    QVariantMap receiver() const;
+    QString copied() const { return copied_; }
+    QString launcherPath() const { return launcher_; }
+    bool launcherStable() const { return launcher_stable_; }
+    // Catálogo único de aplicações; a Session Library lê daqui.
+    const std::vector<perflens::apps::Application>& catalog() const { return apps_; }
+
+    Q_INVOKABLE void refresh();
+    Q_INVOKABLE void select(const QString& id);
+    Q_INVOKABLE void setQuery(const QString& q);
+    Q_INVOKABLE void setLaunchOptions(const QString& text);
+    Q_INVOKABLE void setGamemode(bool on);
+    Q_INVOKABLE void setProfile(const QString& profile);
+    Q_INVOKABLE QString compose() const;
+    Q_INVOKABLE bool copyCommand();
+    Q_INVOKABLE bool addNative(const QString& name, const QString& path, const QString& notes);
+
+signals:
+    void applicationsChanged();
+    void selectedChanged();
+    void queryChanged();
+    void showComponentsChanged();
+    void busyChanged();
+    void receiverChanged();
+    void copiedChanged();
+
+private:
+    void apply(std::vector<perflens::apps::Application> apps);
+    void filter();
+    void updateStatus();
+    void persistSelected();
+    void describeSelected();
+    QVariantMap toVariant(const perflens::apps::Application& a) const;
+    SessionController& sessions_;
+    std::vector<perflens::apps::Application> apps_;
+    QVariantList visible_;
+    QVariantMap selected_;
+    QString query_;
+    QString status_;
+    QString copied_;
+    QString launcher_;
+    bool launcher_stable_{false};
+    bool busy_{false};
+    bool show_components_{false};
+    int components_{0};
+    std::future<std::vector<perflens::apps::Application>> task_;
+    QTimer poll_;
+};

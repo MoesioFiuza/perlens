@@ -193,6 +193,64 @@ CREATE INDEX IF NOT EXISTS idx_frame_session ON frame_calls(session_id,id);
 CREATE INDEX IF NOT EXISTS idx_frame_stream ON frame_calls(stream_id,id);
 )SQL";
 
+// Schema 4: só tabelas novas. CREATE TABLE simples, sem IF NOT EXISTS: uma
+// estrutura pré-existente ou incompatível faz a transação falhar e reverter.
+constexpr const char* kSchemaV4 = R"SQL(
+CREATE TABLE session_producers(
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  pid INTEGER NOT NULL,
+  process_start INTEGER NOT NULL,
+  comm TEXT,
+  declared_app TEXT,
+  PRIMARY KEY(session_id, pid, process_start)
+) WITHOUT ROWID;
+CREATE TABLE session_applications(
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  app_id TEXT NOT NULL CHECK(length(app_id) BETWEEN 1 AND 80),
+  app_name TEXT NOT NULL CHECK(length(app_name) <= 200),
+  role TEXT NOT NULL CHECK(role IN ('primary','secondary')),
+  source TEXT NOT NULL CHECK(source IN ('launcher','manual')),
+  updated_unix INTEGER NOT NULL,
+  PRIMARY KEY(session_id, app_id)
+) WITHOUT ROWID;
+CREATE UNIQUE INDEX idx_session_primary ON session_applications(session_id) WHERE role='primary';
+CREATE INDEX idx_application_sessions ON session_applications(app_id, session_id);
+CREATE TABLE session_metadata(
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  key TEXT NOT NULL CHECK(length(key) BETWEEN 1 AND 64),
+  value TEXT NOT NULL CHECK(length(value) BETWEEN 1 AND 4096),
+  updated_unix INTEGER NOT NULL,
+  PRIMARY KEY(session_id, key)
+) WITHOUT ROWID;
+CREATE TABLE session_summaries(
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  queue_id INTEGER NOT NULL,
+  swapchain INTEGER NOT NULL,
+  t0_ns INTEGER NOT NULL,
+  t1_ns INTEGER NOT NULL,
+  method TEXT NOT NULL,
+  source_last_id INTEGER NOT NULL,
+  source_frames INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  payload TEXT NOT NULL CHECK(length(payload) <= 16384),
+  computed_unix INTEGER NOT NULL,
+  PRIMARY KEY(session_id, queue_id, swapchain, t0_ns, t1_ns, method)
+) WITHOUT ROWID;
+)SQL";
+
+struct TableShape {
+    const char* name;
+    const char* columns; // nomes separados por vírgula, na ordem declarada
+};
+constexpr TableShape kLibraryTables[] = {
+    {"session_producers", "session_id,pid,process_start,comm,declared_app"},
+    {"session_applications", "session_id,app_id,app_name,role,source,updated_unix"},
+    {"session_metadata", "session_id,key,value,updated_unix"},
+    {"session_summaries",
+     "session_id,queue_id,swapchain,t0_ns,t1_ns,method,source_last_id,source_frames,status,payload,computed_unix"},
+};
+constexpr const char* kLibraryIndexes[] = {"idx_session_primary", "idx_application_sessions"};
+
 } // namespace
 
 SessionStore::~SessionStore() { close(); }
@@ -207,7 +265,8 @@ void SessionStore::apply_pragmas(sqlite3* db) {
     sqlite3_exec(db, "PRAGMA journal_size_limit=16777216;", nullptr, nullptr, nullptr);
 }
 
-bool SessionStore::open(const DataPaths& paths, bool want_exclusive, std::string& error) {
+bool SessionStore::open(const DataPaths& paths, bool want_exclusive, std::string& error,
+                        bool allow_migration) {
     std::lock_guard write_guard(write_mutex_);
     close();
     paths_ = paths;
@@ -216,6 +275,10 @@ bool SessionStore::open(const DataPaths& paths, bool want_exclusive, std::string
         std::lock_guard query_guard(query_mutex_);
         if (!read_.open(paths_.db, rflags, error)) return false;
         sqlite3_busy_timeout(read_.get(), 3000);
+        bool has_sessions = false;
+        stored_schema_ = read_schema_version(read_.get(), has_sessions);
+        std::string shape;
+        library_ready_ = stored_schema_ == kSchemaVersion && verify_library_schema(read_.get(), shape);
         return true;
     }
     if (!ensure_dir(paths_.root, error)) {
@@ -243,7 +306,17 @@ bool SessionStore::open(const DataPaths& paths, bool want_exclusive, std::string
         return false;
     }
     apply_pragmas(write_.get());
-    if (!migrate(error) || !acquire_lease(error)) {
+    {
+        // Sem chaves estrangeiras activas, excluir uma sessão deixaria órfãos.
+        SqliteStmt fk;
+        if (!fk.prepare(write_.get(), "PRAGMA foreign_keys", error) || fk.step() != SQLITE_ROW
+            || fk.column_int64(0) != 1) {
+            error = "chaves estrangeiras indisponíveis nesta conexão";
+            close();
+            return false;
+        }
+    }
+    if (!migrate(error, allow_migration) || !acquire_lease(error)) {
         close();
         return false;
     }
@@ -280,10 +353,136 @@ void SessionStore::close() {
         lock_fd_ = -1;
     }
     exclusive_ = false;
+    library_ready_ = false;
     metric_cache_.clear();
 }
 
-bool SessionStore::migrate(std::string& error) {
+int SessionStore::read_schema_version(sqlite3* db, bool& has_sessions) const {
+    std::string error;
+    SqliteStmt st;
+    has_sessions = false;
+    bool has_meta = false;
+    if (st.prepare(db, "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('schema_metadata','sessions')",
+                   error)) {
+        while (st.step() == SQLITE_ROW) {
+            const auto name = st.column_text(0);
+            has_meta |= name == "schema_metadata";
+            has_sessions |= name == "sessions";
+        }
+    }
+    st.finalize();
+    if (!has_meta
+        || !st.prepare(db, "SELECT value FROM schema_metadata WHERE key='schema_version'", error)
+        || st.step() != SQLITE_ROW) {
+        return 0;
+    }
+    return static_cast<int>(st.column_int64(0));
+}
+
+bool SessionStore::verify_library_schema(sqlite3* db, std::string& error) const {
+    for (const auto& table : kLibraryTables) {
+        SqliteStmt st;
+        if (!st.prepare(db, "SELECT name FROM pragma_table_info(?) ORDER BY cid", error)) {
+            return false;
+        }
+        st.bind_text(1, table.name);
+        std::string columns;
+        while (st.step() == SQLITE_ROW) {
+            if (!columns.empty()) columns += ',';
+            columns += st.column_text(0);
+        }
+        if (columns != table.columns) {
+            error = std::string("estrutura inesperada em ") + table.name;
+            return false;
+        }
+    }
+    for (const auto* index : kLibraryIndexes) {
+        SqliteStmt st;
+        if (!st.prepare(db, "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", error)) {
+            return false;
+        }
+        st.bind_text(1, index);
+        if (st.step() != SQLITE_ROW) {
+            error = std::string("índice ausente: ") + index;
+            return false;
+        }
+    }
+    return true;
+}
+
+bool SessionStore::backup(sqlite3* source, const std::string& destination, std::string& error) {
+    struct stat st {};
+    if (::lstat(destination.c_str(), &st) == 0) {
+        error = "o destino do backup já existe";
+        return false;
+    }
+    sqlite3* dst = nullptr;
+    if (sqlite3_open_v2(destination.c_str(), &dst, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX,
+                        nullptr)
+        != SQLITE_OK) {
+        error = dst ? sqlite3_errmsg(dst) : "falha ao criar o backup";
+        sqlite3_close(dst);
+        return false;
+    }
+    ::chmod(destination.c_str(), 0600);
+    bool ok = false;
+    if (auto* job = sqlite3_backup_init(dst, "main", source, "main")) {
+        const int rc = sqlite3_backup_step(job, -1);
+        sqlite3_backup_finish(job);
+        ok = rc == SQLITE_DONE;
+    }
+    if (!ok) {
+        error = std::string("backup incompleto: ") + sqlite3_errmsg(dst);
+    } else {
+        // Ficheiro único: o backup não depende de WAL nem de SHM para ser lido.
+        sqlite3_exec(dst, "PRAGMA journal_mode=DELETE", nullptr, nullptr, nullptr);
+        sqlite3_stmt* check = nullptr;
+        ok = sqlite3_prepare_v2(dst, "PRAGMA integrity_check", -1, &check, nullptr) == SQLITE_OK
+            && sqlite3_step(check) == SQLITE_ROW
+            && std::string_view(reinterpret_cast<const char*>(sqlite3_column_text(check, 0))) == "ok";
+        sqlite3_finalize(check);
+        if (!ok) {
+            error = "backup reprovado na verificação de integridade";
+        }
+    }
+    sqlite3_close(dst);
+    if (!ok) {
+        ::unlink(destination.c_str());
+    }
+    return ok;
+}
+
+bool SessionStore::migrate(std::string& error, bool allow_migration) {
+    bool has_sessions = false;
+    const int before = read_schema_version(write_.get(), has_sessions);
+    stored_schema_ = before;
+    if (before > kSchemaVersion) {
+        error = "schema mais recente do que esta versão; não migrar nem apagar";
+        return false;
+    }
+    if (before == 0 && has_sessions) {
+        error = "banco sem versão de schema; não migrar";
+        return false;
+    }
+    const bool upgrade = before > 0 && before < kSchemaVersion;
+    if (upgrade && !allow_migration) {
+        error = "Banco no schema " + std::to_string(before) + ". A migração para o schema "
+              + std::to_string(kSchemaVersion) + " exige backup e pedido explícito: perflens --migrate-sessions";
+        return false;
+    }
+    if (upgrade) {
+        // Cópia consistente (inclui o que está no WAL) antes de qualquer alteração.
+        char stamp[32]{};
+        const auto now = std::time(nullptr);
+        std::tm local{};
+        localtime_r(&now, &local);
+        std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &local);
+        const auto target = paths_.db + ".schema" + std::to_string(before) + '-' + stamp + ".bak";
+        if (!backup(write_.get(), target, error)) {
+            return false;
+        }
+        migration_backup_ = target;
+    }
     SqliteTxn txn(write_.get(), error, true);
     if (!txn.ok()) {
         return false;
@@ -291,21 +490,7 @@ bool SessionStore::migrate(std::string& error) {
     if (!write_.exec(kSchema, error)) {
         return false;
     }
-    SqliteStmt st;
-    if (!st.prepare(write_.get(), "SELECT value FROM schema_metadata WHERE key='schema_version'", error)) {
-        return false;
-    }
-    int version = 0;
-    if (st.step() == SQLITE_ROW) {
-        version = static_cast<int>(st.column_int64(0));
-    }
-    if (version > kSchemaVersion) {
-        error = "schema mais recente do que esta versão; não migrar nem apagar";
-        return false;
-    }
-    st.reset();
-    st.finalize();
-    if (version > 0 && version < 2) {
+    if (before > 0 && before < 2) {
         char* msg = nullptr;
         if (sqlite3_exec(write_.get(), "DROP INDEX IF EXISTS idx_samples_metric;", nullptr, nullptr, &msg)
             != SQLITE_OK) {
@@ -314,6 +499,26 @@ bool SessionStore::migrate(std::string& error) {
             return false;
         }
     }
+    if (before < 4 && !write_.exec(kSchemaV4, error)) {
+        error = "migração para o schema 4 revertida: " + error;
+        return false;
+    }
+    if (!verify_library_schema(write_.get(), error)) {
+        return false;
+    }
+    if (before < kSchemaVersion) {
+        // As chaves estrangeiras novas têm de fechar com o schema existente.
+        // Varre o banco inteiro, por isso só corre na criação ou na migração.
+        SqliteStmt fk;
+        if (!fk.prepare(write_.get(), "PRAGMA foreign_key_check", error)) {
+            return false;
+        }
+        if (fk.step() == SQLITE_ROW) {
+            error = "chave estrangeira violada em " + fk.column_text(0);
+            return false;
+        }
+    }
+    SqliteStmt st;
     if (!st.prepare(write_.get(),
                     "INSERT INTO schema_metadata(key,value) VALUES('schema_version',?) "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -325,7 +530,13 @@ bool SessionStore::migrate(std::string& error) {
         error = sqlite3_errmsg(write_.get());
         return false;
     }
-    return txn.commit();
+    st.finalize();
+    if (!txn.commit()) {
+        return false;
+    }
+    stored_schema_ = kSchemaVersion;
+    library_ready_ = true;
+    return true;
 }
 
 bool SessionStore::pid_alive(int pid, std::int64_t starttime) const {
@@ -880,13 +1091,37 @@ bool SessionStore::write_snapshots(const std::string& session_id, const std::vec
             reset_writers();
             return false;
         }
+        if (!snap.producers.empty()) {
+            // Evidência imutável: a primeira observação do produtor prevalece.
+            SqliteStmt producer;
+            if (!producer.prepare(write_.get(),
+                    "INSERT INTO session_producers(session_id,pid,process_start,comm,declared_app)"
+                    " VALUES(?,?,?,?,?) ON CONFLICT(session_id,pid,process_start) DO NOTHING", error)) {
+                reset_writers();
+                return false;
+            }
+            for (const auto& origin : snap.producers) {
+                producer.bind_text_static(1, session_id);
+                producer.bind_int64(2, origin.pid);
+                producer.bind_int64(3, std::bit_cast<std::int64_t>(origin.process_start));
+                if (origin.comm.empty()) producer.bind_null(4); else producer.bind_text(4, origin.comm);
+                if (origin.declared_app.empty()) producer.bind_null(5); else producer.bind_text(5, origin.declared_app);
+                if (producer.step() != SQLITE_DONE) {
+                    error = sqlite3_errmsg(write_.get());
+                    reset_writers();
+                    return false;
+                }
+                producer.reset();
+            }
+        }
         for (const auto& frame : snap.frames) {
             const auto& p = frame.call;
             if (!p.target_count || p.target_count > frames::max_targets || p.return_ns < p.enter_ns
                 || !p.enter_ns || frame.received_ns < p.return_ns || frame.received_ns > std::uint64_t(now_ns)
                 || !p.pid || !p.process_start || !p.instance || !p.device || !p.queue
                 || !p.sequence || p.dropped >= p.sequence || !frame.recording_epoch
-                || (p.flags & ~(frames::truncated | frames::individual_results | frames::timings_sampled))
+                || (p.flags & ~(frames::truncated | frames::individual_results | frames::timings_sampled
+                                | frames::reconnect))
                 || (frame.quality & ~FrameObservation::known_quality)) {
                 error = "observação de frame inválida";
                 reset_writers();
@@ -914,7 +1149,7 @@ bool SessionStore::write_snapshots(const std::string& session_id, const std::vec
             int i = 3;
             for (const auto val : {frame.recording_epoch, p.sequence, p.enter_ns, p.return_ns - p.enter_ns,
                 frame.received_ns - p.return_ns, p.dropped, std::uint64_t(std::int64_t(p.result)),
-                std::uint64_t((p.flags & ~frames::timings_sampled) | frame.quality)}) {
+                std::uint64_t((p.flags & ~(frames::timings_sampled | frames::reconnect)) | frame.quality)}) {
                 frames_stmt.bind_int64(i++, std::bit_cast<std::int64_t>(val));
             }
             // Schema v3: active targets only, little endian, 8-byte ID + two 4-byte fields.

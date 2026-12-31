@@ -146,7 +146,7 @@ PageScaffold {
                         { k: "Nome", v: page.selected.name || "—" },
                         { k: qsTr("Usuário"), v: page.selected.user || "—" },
                         { k: "UID", v: page.selected.uid >= 0 ? String(page.selected.uid) : "—" },
-                        { k: "CPU", v: Number(page.selected.cpu).toFixed(1) + " %" },
+                        { k: "CPU", v: Format.number(page.selected.cpu, 1) + " %" },
                         { k: "Memória", v: Format.bytes(page.selected.memory) },
                         { k: "Estado", v: page.selected.state || "—" },
                         { k: "Threads", v: page.selected.threads > 0 ? String(page.selected.threads) : "—" },

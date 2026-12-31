@@ -17,7 +17,10 @@ public:
     SessionStore() = default;
     ~SessionStore();
 
-    [[nodiscard]] bool open(const DataPaths& paths, bool want_exclusive, std::string& error);
+    // allow_migration: um banco existente em schema anterior só é migrado a
+    // pedido. Sem o pedido, a abertura exclusiva falha e nada é alterado.
+    [[nodiscard]] bool open(const DataPaths& paths, bool want_exclusive, std::string& error,
+                            bool allow_migration = false);
     void close();
 
     [[nodiscard]] bool exclusive() const noexcept { return exclusive_; }
@@ -57,6 +60,32 @@ public:
     [[nodiscard]] std::string fingerprint_json(const std::string& id) const;
     [[nodiscard]] std::vector<std::string> metric_ids(const std::string& session_id) const;
 
+    // Session Library (schema 4). Leituras devolvem vazio se as tabelas não existirem.
+    [[nodiscard]] bool library_ready() const noexcept { return library_ready_; }
+    [[nodiscard]] int stored_schema() const noexcept { return stored_schema_; }
+    [[nodiscard]] const std::string& migration_backup() const noexcept { return migration_backup_; }
+    [[nodiscard]] std::vector<LibraryEntry> library() const;
+    [[nodiscard]] std::optional<LibraryEntry> library_entry(const std::string& id) const;
+    [[nodiscard]] std::vector<std::pair<std::string, std::string>> session_metadata(const std::string& id) const;
+    // Define a associação e o estado da decisão numa única transação.
+    // replace: remove as demais associações da sessão.
+    [[nodiscard]] bool associate(const std::string& id, const std::vector<SessionApplication>& apps,
+                                 bool replace, std::string_view state, std::string& error);
+    [[nodiscard]] bool promote_application(const std::string& id, const std::string& app_id,
+                                           std::string& error);
+    // app_id vazio: remove todas as associações.
+    [[nodiscard]] bool dissociate(const std::string& id, const std::string& app_id, std::string_view state,
+                                  std::string& error);
+    // Valor vazio remove a chave. Chaves e tamanhos são validados.
+    [[nodiscard]] bool set_metadata(const std::string& id,
+                                    const std::vector<std::pair<std::string, std::string>>& fields,
+                                    std::string& error);
+    [[nodiscard]] static std::size_t metadata_limit(std::string_view key) noexcept;
+    [[nodiscard]] std::optional<SummaryRecord> cached_summary(const SummaryKey& key) const;
+    [[nodiscard]] bool store_summary(const SummaryRecord& record, std::string& error);
+    // Cópia consistente pela SQLite Backup API, com integrity_check no destino.
+    [[nodiscard]] static bool backup(sqlite3* source, const std::string& destination, std::string& error);
+
     [[nodiscard]] PersistenceStats sizes() const;
     [[nodiscard]] std::uint64_t free_bytes() const;
     [[nodiscard]] const std::string& db_path() const { return paths_.db; }
@@ -67,7 +96,9 @@ private:
     [[nodiscard]] bool write_snapshot_body(const std::string& session_id, const PersistSnapshot& snap,
                                            PersistenceStats& stats, std::string& error);
     void apply_pragmas(sqlite3* db);
-    [[nodiscard]] bool migrate(std::string& error);
+    [[nodiscard]] bool migrate(std::string& error, bool allow_migration);
+    [[nodiscard]] bool verify_library_schema(sqlite3* db, std::string& error) const;
+    [[nodiscard]] int read_schema_version(sqlite3* db, bool& has_sessions) const;
     [[nodiscard]] bool prepare_writers(std::string& error);
     void finalize_writers();
     void reset_writers();
@@ -97,6 +128,9 @@ private:
     int lock_fd_{-1};
     bool exclusive_{false};
     bool leased_{false};
+    bool library_ready_{false};
+    int stored_schema_{0};
+    std::string migration_backup_;
     mutable std::recursive_mutex write_mutex_;
     mutable std::mutex query_mutex_;
     mutable std::unordered_map<std::string, int> metric_cache_;

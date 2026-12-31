@@ -3,6 +3,7 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Window
 import PerfLens
+import "../Format.js" as Format
 
 FocusScope {
     id: root
@@ -46,8 +47,7 @@ FocusScope {
     palette.highlightedText: Theme.text
 
     function value(n, places) {
-        if (n === undefined || n === null) return "—"
-        return Number(n).toFixed(places).replace(".", ",")
+        return Format.number(n, places)
     }
     function presentResult(code) {
         if (code === undefined || code === null) return "—"
@@ -124,7 +124,7 @@ FocusScope {
                  "memory.used_ratio": qsTr("RAM"), "vram.used_ratio": qsTr("VRAM"),
                  "storage.read_bytes_per_s": qsTr("Armazenamento"),
                  "cpu.pressure.some.avg10": qsTr("PSI CPU"),
-                 "gpu.temperature": qsTr("Temperatura")})[id] || id
+                 "gpu.temperature": qsTr("Temperatura")})[id] || Format.metricName(id)
     }
     onWindowVisibleChanged: frameTrace.setActive(windowVisible)
     Component.onCompleted: {
@@ -163,9 +163,9 @@ FocusScope {
         RowLayout {
             Layout.fillWidth: true
             spacing: Theme.space12
-            BrandMark { Layout.preferredWidth: 36; Layout.preferredHeight: 36 }
             ColumnLayout {
-                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: 205
                 spacing: 0
                 Label {
                     text: qsTr("Frame Trace")
@@ -177,32 +177,52 @@ FocusScope {
                 }
                 Mono {
                     text: view.state || qsTr("Consultando")
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
                     color: root.alert ? Theme.accent : Theme.textSecondary
                 }
             }
-            GeometricButton { compact: true; text: qsTr("Sessões"); onActivated: session.setOverlay("library") }
-            GeometricButton {
-                visible: root.replay
-                compact: true
-                text: session.demonstration ? qsTr("Demo") : qsTr("Live")
-                onActivated: frameTrace.setSource("")
-            }
-            GeometricButton {
-                compact: true
-                text: qsTr("Investigar")
-                enabled: root.pickedEvent.start !== undefined && root.analyzing
-                checked: root.investigating
-                onActivated: {
-                    if (root.investigating) frameTrace.closeInvestigation()
-                    else frameTrace.investigate(root.pickedEvent.start, root.pickedEvent.duration || 1,
-                                                root.pickedEvent.kind || 0, 5)
+            Flow {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                spacing: Theme.space8
+                GeometricButton { compact: true; text: qsTr("Sessões"); onActivated: session.setOverlay("library") }
+                GeometricButton { compact: true; text: qsTr("Capture Hub"); onActivated: session.setOverlay("hub") }
+                GeometricButton {
+                    compact: true
+                    text: qsTr("Comparar")
+                    onActivated: {
+                        if (session.demonstration)
+                            session.compareFrames("demo:fps_gain", "demo:fps_gain", "", "", 0, 0, 0, 0)
+                        else if (frameTrace.source.length)
+                            sessionLibrary.compareSession(frameTrace.source, frameTrace.selected)
+                        else
+                            session.setOverlay("library")
+                    }
                 }
-            }
-            GeometricButton {
-                compact: true
-                text: qsTr("Configuração")
-                checked: root.config
-                onActivated: root.config = !root.config
+                GeometricButton {
+                    visible: root.replay
+                    compact: true
+                    text: session.demonstration ? qsTr("Demo") : qsTr("Live")
+                    onActivated: frameTrace.setSource("")
+                }
+                GeometricButton {
+                    compact: true
+                    text: qsTr("Investigar")
+                    enabled: root.pickedEvent.start !== undefined && root.analyzing
+                    checked: root.investigating
+                    onActivated: {
+                        if (root.investigating) frameTrace.closeInvestigation()
+                        else frameTrace.investigate(root.pickedEvent.start, root.pickedEvent.duration || 1,
+                                                    root.pickedEvent.kind || 0, 5)
+                    }
+                }
+                GeometricButton {
+                    compact: true
+                    text: qsTr("Configuração")
+                    checked: root.config
+                    onActivated: root.config = !root.config
+                }
             }
             GeometricButton { compact: true; text: I18n.close; onActivated: root.closePage() }
         }
@@ -217,17 +237,16 @@ FocusScope {
                 checked: settings.graphicProfile
                 onActivated: settings.graphicProfile = !settings.graphicProfile
                 ToolTip.visible: graphicHover.hovered
-                ToolTip.text: qsTr("Coleta a 250 ms. Não altera clocks nem o driver.")
+                ToolTip.text: qsTr("Intervalo de coleta: 250 ms.")
                 HoverHandler { id: graphicHover }
             }
             Mono {
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
-                visible: !session.demonstration
-                text: !setup.supported ? qsTr("Captura nativa indisponível neste build.")
+                visible: !session.demonstration && text.length > 0
+                text: !setup.supported ? qsTr("Captura nativa indisponível.")
                       : !setup.socket ? qsTr("Relance o PerfLens com o comando abaixo.")
-                      : qsTr("Socket %1. Relance a aplicação se o socket mudar.")
-                            .arg(setup.socket)
+                      : ""
             }
             Repeater {
                 model: [
@@ -286,7 +305,7 @@ FocusScope {
                           : phase === "waiting" ? qsTr("Aguardando aplicação")
                           : phase === "select" ? qsTr("Selecione a aplicação")
                           : phase === "empty" ? qsTr("Sem dados de frames")
-                          : phase === "unavailable" ? qsTr("Receiver indisponível")
+                          : phase === "unavailable" ? qsTr("Receptor indisponível")
                           : qsTr("Captura desativada")
                     color: Theme.text
                     font.family: Theme.fontDisplay
@@ -304,7 +323,11 @@ FocusScope {
                     GeometricButton {
                         visible: phase === "waiting" && !!setup.native
                         text: qsTr("Copiar comando")
-                        onActivated: frameTrace.copy(setup.native)
+                        onActivated: frameTrace.copy(setup.steam || setup.native)
+                    }
+                    GeometricButton {
+                        text: qsTr("Capture Hub")
+                        onActivated: session.setOverlay("hub")
                     }
                     GeometricButton {
                         text: qsTr("Abrir sessão")
@@ -359,9 +382,9 @@ FocusScope {
                 spacing: 0
                 Repeater {
                     model: [
-                        {label: qsTr("FPS médio"), data: stats.fps, unit: "", places: 2, accent: false},
-                        {label: qsTr("1% low"), data: stats.low1, unit: qsTr("FPS"), places: 2, accent: false},
-                        {label: qsTr("P99 frametime"), data: stats.p99, unit: qsTr("ms"), places: 2, accent: false},
+                        {label: qsTr("FPS médio"), data: stats.fps, unit: qsTr("FPS"), places: 1, accent: false},
+                        {label: qsTr("1% Low"), data: stats.low1, unit: qsTr("FPS"), places: 1, accent: false},
+                        {label: qsTr("Frametime P99"), data: stats.p99, unit: qsTr("ms"), places: 2, accent: false},
                         {label: qsTr("Eventos"), data: view.eventCount, unit: "", places: 0, accent: true}
                     ]
                     Item {
@@ -434,7 +457,7 @@ FocusScope {
                 visible: root.extra
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
-                text: qsTr("Média %1  ·  mediana %2  ·  mín %3  ·  máx %4  ·  P95 %5  ·  P99,9 %6  ·  0,1% low %7  ·  desvio %8  ·  MAD %9  ·  %10 intervalos")
+                text: qsTr("Média %1  ·  mediana %2  ·  mín %3  ·  máx %4  ·  P95 %5  ·  P99,9 %6  ·  0,1% Low %7  ·  desvio %8  ·  MAD %9  ·  %10 intervalos")
                     .arg(root.value(stats.mean, 2)).arg(root.value(stats.median, 2)).arg(root.value(stats.min, 2))
                     .arg(root.value(stats.max, 2)).arg(root.value(stats.p95, 2)).arg(root.value(stats.p999, 2))
                     .arg(root.value(stats.low01, 2)).arg(root.value(stats.deviation, 2)).arg(root.value(stats.mad, 2))
@@ -449,7 +472,7 @@ FocusScope {
                     GeometricButton {
                         required property int modelData
                         compact: true
-                        text: modelData ? qsTr("%1s").arg(modelData) : qsTr("Completo")
+                        text: modelData ? qsTr("%1 s").arg(modelData) : qsTr("Completo")
                         checked: view.following !== false && root.windowSeconds === modelData
                         onActivated: { root.windowSeconds = modelData; root.cursor = -1; root.pickedEvent = ({}); frameTrace.follow(modelData) }
                     }
@@ -554,8 +577,8 @@ FocusScope {
                             draw(left, py, right, py, grid)
                             if (i > 0 && i < 4) draw(px, top, px, bottom, grid)
                             c.fillStyle = fg
-                            c.fillText((max * i / 4).toFixed(0), 8, py + 4)
-                            c.fillText((snapshot.from + (snapshot.to - snapshot.from) * i / 4).toFixed(2), px - 18, bottom + 16)
+                            c.fillText(Format.number(max * i / 4, 0), 8, py + 4)
+                            c.fillText(Format.number(snapshot.from + (snapshot.to - snapshot.from) * i / 4, 2), px - 18, bottom + 16)
                         }
                         draw(left, top, left, bottom, axis)
                         draw(left, bottom, right, bottom, axis)
@@ -687,7 +710,8 @@ FocusScope {
                         required property var modelData
                         Layout.fillWidth: true
                         Layout.preferredHeight: 96
-                        title: root.chartTitle(modelData.id)
+                        title: root.chartTitle(modelData.id) + (modelData.resolutionNs
+                            ? qsTr("  ·  %1 ms").arg(Math.round(modelData.resolutionNs / 1e6)) : "")
                         values: modelData.values || []
                         times: modelData.times || []
                         available: (modelData.values || []).length > 1
@@ -700,6 +724,20 @@ FocusScope {
                         showCursor: true
                         markers: [Number(investigation.origin || 0) + (root.pickedEvent.start || 0) * 1e9]
                         emptyReason: modelData.limitation || qsTr("Sem série")
+                    }
+                }
+                Repeater {
+                    model: investigation.associations || []
+                    Mono {
+                        required property var modelData
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        text: modelData.b + qsTr("  r %1  ρ %2  n %3  lag %4")
+                            .arg(root.value(modelData.pearson, 2))
+                            .arg(root.value(modelData.spearman, 2))
+                            .arg(modelData.pairs || 0)
+                            .arg(modelData.lag ? qsTr("%1 × %2 ms").arg(modelData.lag)
+                                .arg(root.value((modelData.lagSeconds || 0) * 1000, 0)) : qsTr("0"))
                     }
                 }
                 Repeater {
@@ -772,7 +810,7 @@ FocusScope {
                     Mono {
                         wrapMode: Text.Wrap
                         Layout.fillWidth: true
-                        text: qsTr("Mediana %1 ms  ·  P95 %2  ·  P99,9 %3  ·  0,1% low %4")
+                        text: qsTr("Mediana %1 ms  ·  P95 %2  ·  P99,9 %3  ·  0,1% Low %4")
                             .arg(root.value(stats.median, 2)).arg(root.value(stats.p95, 2))
                             .arg(root.value(stats.p999, 2)).arg(root.value(stats.low01, 2))
                     }
@@ -875,13 +913,11 @@ FocusScope {
                 Layout.fillWidth: true
                 spacing: Theme.space16
                 Mono {
-                    text: qsTr("%1 apresentações  ·  %2 válidos  ·  %3%  ·  %4 descont.  ·  %5")
-                        .arg(view.streamCount === undefined ? (currentStream.count || 0) : view.streamCount)
-                        .arg(view.validCount === undefined ? (stats.n || 0) : view.validCount)
-                        .arg(view.coverage === undefined ? "—" : root.value(100 * view.coverage, 1))
-                        .arg(view.boundaries || 0)
-                        .arg(view.writer === "recording" ? qsTr("gravando") : view.writer === "paused" ? qsTr("pausada")
-                             : view.writer === "failed" ? qsTr("falha") : qsTr("inativa"))
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    text: qsTr("%1 apresentações · Cobertura %2")
+                        .arg(Format.number(view.streamCount ?? currentStream.count, 0))
+                        .arg(Format.percent(view.coverage))
                     ToolTip.visible: qualityHover.hovered
                     ToolTip.text: qsTr("Frametime: intervalo entre entradas de vkQueuePresentKHR, não tempo de GPU. Lacunas e perdas do produtor não são somadas.")
                     HoverHandler { id: qualityHover }
@@ -898,10 +934,17 @@ FocusScope {
                 visible: root.details
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
-                text: qsTr("Lacunas da fila %1  ·  perdas do produtor %2  ·  rejeitados %3  ·  exclusões %4  ·  persistidos %5  ·  descartados %6  ·  recebidas nesta consulta %7")
-                    .arg(view.missing || 0).arg(view.producerDrops || 0).arg(view.invalid || 0)
-                    .arg(view.excluded || 0).arg(view.persisted || 0).arg(view.writerDrops || 0)
-                    .arg(view.received || 0)
+                text: qsTr("%1 intervalos válidos · %2 descontinuidades · %3 lacunas · %4 perdas do produtor · %5 gravações descartadas")
+                    .arg(Format.number(view.validCount ?? stats.n, 0)).arg(Format.number(view.boundaries, 0))
+                    .arg(Format.number(view.missing, 0)).arg(Format.number(view.producerDrops, 0)).arg(Format.number(view.writerDrops, 0))
+                    + "\n" + qsTr("%1 recebidas · %2 persistidas · %3 rejeitadas · %4 excluídas")
+                    .arg(Format.number(view.received, 0)).arg(Format.number(view.persisted, 0))
+                    .arg(Format.number(view.invalid, 0)).arg(Format.number(view.excluded, 0))
+            }
+            Mono {
+                visible: root.details && !!view.writer
+                text: qsTr("Gravação: %1").arg(({recording: I18n.rec, paused: qsTr("Pausada"),
+                            failed: qsTr("Falha"), finalizing: I18n.finalizing})[view.writer] || qsTr("Inativa"))
             }
             Mono {
                 visible: view.limited === true || view.historyLimited === true || view.eventLimited === true
@@ -914,7 +957,7 @@ FocusScope {
     component StreamPicker: Item {
         id: pick
         implicitWidth: Math.min(420, Math.max(240, labelCol.implicitWidth + 24))
-        implicitHeight: 44
+        implicitHeight: 36
         Accessible.role: Accessible.ComboBox
         Accessible.name: qsTr("Aplicação")
         activeFocusOnTab: true
@@ -934,16 +977,11 @@ FocusScope {
             anchors.margins: 10
             Label {
                 width: parent.width
-                text: root.currentStream.name || qsTr("Aplicação")
+                text: root.currentStream.name || qsTr("Selecione uma aplicação")
                 color: Theme.text
                 font.family: Theme.fontDisplay
                 font.pixelSize: 16
                 font.bold: true
-                elide: Text.ElideRight
-            }
-            Mono {
-                width: parent.width
-                text: root.currentStream.summary || qsTr("Nenhuma projeção selecionada")
                 elide: Text.ElideRight
             }
         }
@@ -955,9 +993,9 @@ FocusScope {
             onClicked: menu.open()
         }
         ToolTip.visible: pickHover.containsMouse && !!root.currentStream.identity
-        ToolTip.text: qsTr("Identidade %1  ·  PID %2  ·  início %3  ·  instância %4")
+        ToolTip.text: (root.currentStream.summary ? root.currentStream.summary + "\n" : "")
+            + qsTr("Stream %1 · início %2 · instância %3")
             .arg(root.currentStream.identity || "—")
-            .arg(root.currentStream.pid === undefined ? "—" : root.currentStream.pid)
             .arg(root.currentStream.startTime === undefined ? "—" : root.currentStream.startTime)
             .arg(root.currentStream.instance === undefined ? "—" : root.currentStream.instance)
         Popup {

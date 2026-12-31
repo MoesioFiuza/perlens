@@ -1,4 +1,5 @@
 #include "frames/Transport.hpp"
+#include "frames/Endpoint.hpp"
 #include <vulkan/vk_layer.h>
 
 #include <algorithm>
@@ -77,21 +78,45 @@ std::atomic<std::uint64_t> ids{1};
 std::mutex producer_init;
 std::atomic<int> socket_fd{-1};
 std::atomic<bool> disconnected{};
+std::atomic<bool> mark_reconnect{};
+std::atomic<std::uint64_t> last_reconnect_ns{};
 std::uint64_t process_ticks{};
 pid_t producer_pid{};
 struct CloseSocket { ~CloseSocket() { if (const int fd = socket_fd.load(); fd >= 0) ::close(fd); } } close_socket;
 
-void setup() {
-    std::lock_guard lock(producer_init);
-    if (socket_fd.load() >= 0) return;
+bool try_connect(bool after_drop) {
     const auto pid = ::getpid();
     const auto ticks = process_start(pid);
-    if (!ticks) return;
-    const auto fd = connect_producer(std::getenv("PERFLENS_FRAME_SOCKET"));
-    if (fd < 0) return;
+    if (!ticks) return false;
+    const auto fd = connect_producer(env_or_default_socket());
+    if (fd < 0) return false;
     producer_pid = pid;
     process_ticks = ticks;
     socket_fd.store(fd, std::memory_order_release);
+    disconnected.store(false, std::memory_order_relaxed);
+    if (after_drop) mark_reconnect.store(true, std::memory_order_relaxed);
+    return true;
+}
+
+void setup() {
+    std::lock_guard lock(producer_init);
+    if (socket_fd.load() >= 0 && !disconnected.load(std::memory_order_relaxed)) return;
+    if (socket_fd.load() >= 0) return;
+    try_connect(false);
+}
+
+void maybe_reconnect() {
+    if (socket_fd.load(std::memory_order_acquire) >= 0 && !disconnected.load(std::memory_order_relaxed)) return;
+    const auto now = monotonic_ns();
+    auto last = last_reconnect_ns.load(std::memory_order_relaxed);
+    if (last && now > last && now - last < 1'000'000'000ull) return;
+    if (!last_reconnect_ns.compare_exchange_strong(last, now, std::memory_order_relaxed)) return;
+    std::unique_lock lock(producer_init, std::try_to_lock);
+    if (!lock) return;
+    const bool drop = disconnected.load(std::memory_order_relaxed);
+    const int old = socket_fd.exchange(-1, std::memory_order_acq_rel);
+    if (old >= 0) ::close(old);
+    try_connect(drop || old >= 0);
 }
 template<class T> void* key(T handle) { return handle ? *reinterpret_cast<void* const*>(handle) : nullptr; }
 Instance find_instance(void* k) {
@@ -216,7 +241,7 @@ ENTRY void CALL get_queue2(VkDevice d, const VkDeviceQueueInfo2* info, VkQueue* 
 ENTRY VkResult CALL create_swap(VkDevice d, const VkSwapchainCreateInfoKHR* info,
                                 const VkAllocationCallbacks* a, VkSwapchainKHR* out) noexcept {
     const auto rc = device_fn<PFN_vkCreateSwapchainKHR>(d, "vkCreateSwapchainKHR")(d, info, a, out);
-    if (rc == VK_SUCCESS && socket_fd.load(std::memory_order_acquire) >= 0) try {
+    if (rc == VK_SUCCESS) try {
         registry.change([&](Dispatch& e) { e.swaps.push_back({d, *out, ids++}); });
     } catch (...) {}
     return rc;
@@ -224,7 +249,7 @@ ENTRY VkResult CALL create_swap(VkDevice d, const VkSwapchainCreateInfoKHR* info
 ENTRY VkResult CALL create_shared_swaps(VkDevice d, std::uint32_t count, const VkSwapchainCreateInfoKHR* info,
                                         const VkAllocationCallbacks* a, VkSwapchainKHR* out) noexcept {
     const auto rc = device_fn<PFN_vkCreateSharedSwapchainsKHR>(d, "vkCreateSharedSwapchainsKHR")(d, count, info, a, out);
-    if (rc == VK_SUCCESS && socket_fd.load(std::memory_order_acquire) >= 0) try {
+    if (rc == VK_SUCCESS) try {
         registry.change([&](Dispatch& e) {
             for (std::uint32_t i = 0; i < count; ++i) e.swaps.push_back({d, out[i], ids++});
         });
@@ -233,13 +258,15 @@ ENTRY VkResult CALL create_shared_swaps(VkDevice d, std::uint32_t count, const V
 }
 ENTRY void CALL destroy_swap(VkDevice d, VkSwapchainKHR s, const VkAllocationCallbacks* a) noexcept {
     const auto next = device_fn<PFN_vkDestroySwapchainKHR>(d, "vkDestroySwapchainKHR");
-    if (socket_fd.load(std::memory_order_acquire) >= 0) try {
+    try {
         registry.change([&](Dispatch& e) { std::erase_if(e.swaps, [&](auto& v) { return v.device == d && v.handle == s; }); });
     } catch (...) {}
     next(d, s, a);
 }
 
 ENTRY VkResult CALL present(VkQueue q, const VkPresentInfoKHR* info) noexcept {
+    if (socket_fd.load(std::memory_order_acquire) < 0 || disconnected.load(std::memory_order_relaxed))
+        maybe_reconnect();
     const int fd = socket_fd.load(std::memory_order_acquire);
     const bool active = fd >= 0 && !disconnected.load(std::memory_order_relaxed) && producer_pid == ::getpid();
     // Measure the full hook on roughly 1/64 calls per presenting thread.
@@ -290,8 +317,9 @@ ENTRY VkResult CALL present(VkQueue q, const VkPresentInfoKHR* info) noexcept {
         msg.previous_intercept_ns = stream->intercept_ns.load(std::memory_order_relaxed);
     }
     const auto begin = sample ? monotonic_ns() : 0;
+    if (mark_reconnect.exchange(false, std::memory_order_relaxed)) msg.flags |= reconnect;
     if (!publish(fd, msg)) {
-        if (errno == ECONNREFUSED || errno == ENOTCONN || errno == EPIPE)
+        if (errno == ECONNREFUSED || errno == ENOTCONN || errno == EPIPE || errno == ENOENT)
             disconnected.store(true, std::memory_order_relaxed);
         stream->lost.fetch_add(1, std::memory_order_relaxed);
     }

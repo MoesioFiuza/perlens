@@ -1,6 +1,7 @@
 #include "collectors/DemoProvider.hpp"
 #include "collectors/linux/LinuxTelemetryProvider.hpp"
 #include "core/Version.hpp"
+#include "core/time/MonotonicClock.hpp"
 #include "core/temporal/TemporalEngine.hpp"
 #include "frames/Investigate.hpp"
 #include "diagnostics/DiagnosticEngine.hpp"
@@ -97,7 +98,32 @@ int main() {
     std::cout << "  collect_ms=" << second.stats.total_duration_ms
               << " self_cpu=" << (second.stats.self_cpu_available ? second.stats.self_cpu_percent : -1)
               << " self_rss=" << (second.stats.self_rss_available ? second.stats.self_rss_bytes : -1)
+              << " self_pss=" << (second.stats.self_pss_available ? second.stats.self_pss_bytes : -1)
               << "\n";
+    {
+        const auto clocks = perflens::core::check_clock_domain();
+        std::cout << "  clock_domain same=" << clocks.same_domain
+                  << " spread_ns=" << clocks.spread_ns
+                  << " gettime=" << clocks.clock_gettime_ns
+                  << " steady=[" << clocks.steady_before_ns << "," << clocks.steady_after_ns << "]\n";
+        if (!clocks.same_domain) {
+            std::cout << "  clock_domain FAIL\n";
+        }
+    }
+    {
+        linux.set_graphic_profile(true);
+        const auto g0 = linux.collect();
+        const auto g1 = linux.collect();
+        const auto* cpu0 = perflens::core::find_sample(g0, "cpu.utilization");
+        const auto* cpu1 = perflens::core::find_sample(g1, "cpu.utilization");
+        const auto* mem1 = perflens::core::find_sample(g1, "memory.used_ratio");
+        std::cout << "  graphic cpu0="
+                  << (cpu0 ? std::string(perflens::core::to_string(cpu0->freshness)) : "missing")
+                  << " cpu1=" << (cpu1 ? std::string(perflens::core::to_string(cpu1->freshness)) : "missing")
+                  << " mem1=" << (mem1 ? std::string(perflens::core::to_string(mem1->freshness)) : "missing")
+                  << "\n";
+        linux.set_graphic_profile(false);
+    }
     for (const auto& t : second.stats.collectors) {
         std::cout << "  collector " << t.id << " ran=" << t.ran << " ms=" << t.duration_ms
                   << " failures=" << t.read_failures << "\n";

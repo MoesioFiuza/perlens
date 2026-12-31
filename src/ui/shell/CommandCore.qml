@@ -256,7 +256,7 @@ Item {
                     width: contentCol.width
                     spacing: Theme.space8
                     ActionChip { label: I18n.historical; commandId: "session.library"; cut: 10 }
-                    ActionChip { label: I18n.compareAb; commandId: "session.compare"; cut: 6 }
+                    ActionChip { label: qsTr("Comparar sessões"); commandId: "session.compare"; cut: 6 }
                 }
 
                 Text {
@@ -272,6 +272,13 @@ Item {
                     label: qsTr("Frame Trace")
                     commandId: "frames.trace"
                     cut: 4
+                    implicitHeight: 40
+                }
+                ActionChip {
+                    width: contentCol.width
+                    label: qsTr("Capture Hub")
+                    commandId: "frames.hub"
+                    cut: 6
                     implicitHeight: 40
                 }
                 ActionChip {

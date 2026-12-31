@@ -12,10 +12,21 @@
 namespace perflens::collectors {
 namespace linuxos = perflens::platform::linuxos;
 
+void MemoryCollector::emit_cached(core::TelemetrySnapshot& snapshot) {
+    for (auto sample : last_samples_) {
+        sample.freshness = core::ObservationFreshness::Reused;
+        snapshot.samples.insert_or_assign(sample.id, std::move(sample));
+    }
+}
+
 void MemoryCollector::collect(core::TelemetrySnapshot& snapshot) {
     const auto mono = snapshot.monotonic_ts;
     const auto wall = snapshot.wall_ts;
-    const auto put = [&](core::MetricSample sample) { snapshot.samples.insert_or_assign(sample.id, std::move(sample)); };
+    last_samples_.clear();
+    const auto put = [&](core::MetricSample sample) {
+        last_samples_.push_back(sample);
+        snapshot.samples.insert_or_assign(sample.id, std::move(sample));
+    };
     read_failures_ = 0;
 
     const auto text = linuxos::read_file("/proc/meminfo", 64 * 1024);

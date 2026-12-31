@@ -40,10 +40,10 @@ QVariant ProcessTableModel::data(const QModelIndex& index, int role) const {
     case User:
         return QString::fromStdString(row.user);
     case Cpu:
-        return QLocale::c().toString(row.cpu_percent, 'f', 1);
+        return QLocale().toString(row.cpu_percent, 'f', 1);
     case Memory: {
         const double mib = row.memory_bytes / (1024.0 * 1024.0);
-        return QLocale::c().toString(mib, 'f', 0) + QStringLiteral(" MiB");
+        return QLocale().toString(mib, 'f', 0) + QStringLiteral(" MiB");
     }
     case State:
         return QString::fromStdString(row.state);

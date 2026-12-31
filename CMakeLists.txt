@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(PerfLens VERSION 0.7.3 LANGUAGES C CXX)
+project(PerfLens VERSION 0.7.5 LANGUAGES C CXX)
 
 # i18n: fonte pt_BR via qsTr (I18n.qml) e QObject::tr (C++).
 # Extração futura: lupdate src -ts src/ui/i18n/perflens_en.ts
@@ -69,7 +69,11 @@ add_library(perflens_core STATIC
     src/sessions/Database.cpp
     src/sessions/Recorder.cpp
     src/sessions/Comparison.cpp
+    src/sessions/FrameCompare.cpp
+    src/sessions/Library.cpp
+    src/sessions/LibraryStore.cpp
     src/sessions/Export.cpp
+    src/apps/Applications.cpp
     src/scripting/Protocol.cpp
     src/scripting/LinuxSandbox.cpp
     src/scripting/WorkerEval.cpp
@@ -94,6 +98,14 @@ add_executable(perflens_core_check src/app/core_check.cpp)
 target_link_libraries(perflens_core_check PRIVATE perflens_core)
 add_executable(perflens-frame-correlation-check tests/frame_correlation.cpp)
 target_link_libraries(perflens-frame-correlation-check PRIVATE perflens_core)
+add_executable(perflens-frame-compare-check tests/frame_compare.cpp)
+target_link_libraries(perflens-frame-compare-check PRIVATE perflens_core)
+add_executable(perflens-application-discovery-check tests/application_discovery.cpp)
+target_link_libraries(perflens-application-discovery-check PRIVATE perflens_core)
+add_executable(perflens-session-library-check tests/session_library.cpp)
+target_link_libraries(perflens-session-library-check PRIVATE perflens_core)
+add_executable(perflens-capture-endpoint-check tests/capture_endpoint.cpp)
+target_link_libraries(perflens-capture-endpoint-check PRIVATE perflens_core)
 
 option(PERFLENS_NATIVE_CAPTURE "Build the local Vulkan explicit layer and diagnostic receiver" OFF)
 if(PERFLENS_NATIVE_CAPTURE)
@@ -127,6 +139,7 @@ endif()
 add_executable(perflens-lua-worker src/app/lua_worker.cpp)
 target_link_libraries(perflens-lua-worker PRIVATE perflens_core)
 install(TARGETS perflens-lua-worker RUNTIME DESTINATION bin)
+add_dependencies(perflens_core_check perflens-lua-worker)
 
 find_package(Qt6 6.5 QUIET COMPONENTS Core Gui Qml Quick QuickControls2 Svg)
 
@@ -140,6 +153,10 @@ qt_standard_project_setup(REQUIRES 6.5)
 qt_policy(SET QTP0004 NEW)
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
+
+add_executable(perflens-performance-comparison-check tests/performance_comparison.cpp
+    src/ui/models/PerformanceComparisonModel.cpp)
+target_link_libraries(perflens-performance-comparison-check PRIVATE perflens_core Qt6::Core)
 
 qt_add_executable(perflens
     src/app/main.cpp
@@ -157,6 +174,11 @@ qt_add_executable(perflens
     src/ui/models/ScriptStudioController.hpp
     src/ui/models/CommandController.cpp
     src/ui/models/CommandController.hpp
+    src/ui/models/CaptureHubModel.cpp
+    src/ui/models/SessionLibraryModel.cpp
+    src/ui/models/PerformanceComparisonModel.cpp
+    src/ui/models/SessionLibraryModel.hpp
+    src/ui/models/CaptureHubModel.hpp
 )
 
 set(PERFLENS_QML
@@ -177,6 +199,7 @@ set(PERFLENS_QML
     src/ui/navigation/KaleidoscopeGeometry.js
     src/ui/components/BrandMark.qml
     src/ui/components/GeometricFrame.qml
+    src/ui/components/GeometricPanel.qml
     src/ui/components/ShapeFrame.qml
     src/ui/components/AxialDivider.qml
     src/ui/components/SymmetricGrid.qml
@@ -220,6 +243,8 @@ set(PERFLENS_QML
     src/ui/pages/SessionLibrary.qml
     src/ui/pages/SessionReplay.qml
     src/ui/pages/SessionCompare.qml
+    src/ui/pages/PerformanceComparison.qml
+    src/ui/pages/CaptureHub.qml
     src/ui/pages/LuaStudio.qml
 )
 
@@ -288,5 +313,14 @@ target_link_libraries(perflens PRIVATE
 )
 
 target_compile_definitions(perflens PRIVATE $<$<CONFIG:Debug>:QT_QML_DEBUG>)
+add_dependencies(perflens perflens-lua-worker)
+if(PERFLENS_NATIVE_CAPTURE)
+    add_dependencies(perflens perflens-frame-receiver perflens_frame_layer)
+    include(GNUInstallDirs)
+    install(PROGRAMS "${CMAKE_CURRENT_BINARY_DIR}/perflens-run" DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(TARGETS perflens_frame_layer LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/perflens/native-capture)
+    install(FILES "${PERFLENS_LAYER_DIR}/VK_LAYER_PERFLENS_frame_capture.json"
+            DESTINATION ${CMAKE_INSTALL_LIBDIR}/perflens/native-capture)
+endif()
 
 install(TARGETS perflens RUNTIME DESTINATION bin)

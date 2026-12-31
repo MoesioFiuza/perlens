@@ -11,8 +11,10 @@
 #include <QTimer>
 #include <QVariantList>
 #include <QVariantMap>
+#include <atomic>
 #include <mutex>
 #include <optional>
+#include <thread>
 
 class SessionController final : public QObject {
     Q_OBJECT
@@ -22,6 +24,10 @@ class SessionController final : public QObject {
     Q_PROPERTY(qint64 recordingElapsedNs READ recordingElapsedNs NOTIFY recordingChanged)
     Q_PROPERTY(QVariantMap persistStats READ persistStats NOTIFY recordingChanged)
     Q_PROPERTY(bool exclusive READ exclusive NOTIFY recordingChanged)
+    Q_PROPERTY(QString storageState READ storageState CONSTANT)
+    Q_PROPERTY(int storageSchema READ storageSchema CONSTANT)
+    Q_PROPERTY(int requiredSchema READ requiredSchema CONSTANT)
+    Q_PROPERTY(bool operationFailed READ operationFailed NOTIFY recordingChanged)
     Q_PROPERTY(bool demonstration READ demonstration CONSTANT)
     Q_PROPERTY(QVariantList library READ library NOTIFY libraryChanged)
     Q_PROPERTY(QString overlay READ overlay NOTIFY overlayChanged)
@@ -35,6 +41,7 @@ class SessionController final : public QObject {
     Q_PROPERTY(QVariantList replayDiagnostics READ replayDiagnostics NOTIFY replayChanged)
     Q_PROPERTY(QVariantList replayEvents READ replayEvents NOTIFY replayChanged)
     Q_PROPERTY(QVariantMap compareResult READ compareResult NOTIFY compareChanged)
+    Q_PROPERTY(bool compareBusy READ compareBusy NOTIFY compareChanged)
     Q_PROPERTY(QString lastError READ lastError NOTIFY recordingChanged)
 
 public:
@@ -59,6 +66,10 @@ public:
     [[nodiscard]] qint64 recordingElapsedNs() const;
     [[nodiscard]] QVariantMap persistStats() const;
     [[nodiscard]] bool exclusive() const { return recorder_.exclusive(); }
+    QString storageState() const { return storage_state_; }
+    int storageSchema() const { return recorder_.store().stored_schema(); }
+    int requiredSchema() const { return perflens::sessions::kSchemaVersion; }
+    bool operationFailed() const;
     [[nodiscard]] bool demonstration() const { return demonstration_; }
     [[nodiscard]] QVariantList library() const { return library_; }
     [[nodiscard]] QString overlay() const { return overlay_; }
@@ -72,6 +83,7 @@ public:
     [[nodiscard]] QVariantList replayDiagnostics() const { return replay_diagnostics_; }
     [[nodiscard]] QVariantList replayEvents() const { return replay_events_; }
     [[nodiscard]] QVariantMap compareResult() const { return compare_; }
+    [[nodiscard]] bool compareBusy() const { return compare_busy_; }
     [[nodiscard]] QString lastError() const { return last_error_; }
 
     Q_INVOKABLE void refreshLibrary();
@@ -90,6 +102,12 @@ public:
     Q_INVOKABLE void setReplayCursor(qint64 ns);
     Q_INVOKABLE void closeReplay();
     Q_INVOKABLE void compare(const QString& a, const QString& b, const QString& align);
+    Q_INVOKABLE void compareFrames(const QString& a, const QString& b, const QString& streamA,
+                                   const QString& streamB, qint64 a0, qint64 a1, qint64 b0, qint64 b1);
+    Q_INVOKABLE void swapFrameCompare();
+    Q_INVOKABLE QVariantList listFrameStreams(const QString& id) const;
+    Q_INVOKABLE bool setDeclaredGraphics(const QString& id, const QVariantMap& fields);
+    Q_INVOKABLE bool exportFrameCompare(const QString& path, const QString& format, bool overwrite);
     Q_INVOKABLE bool exportCsv(const QString& id, const QString& path, bool overwrite);
     Q_INVOKABLE bool exportJson(const QString& id, const QString& path, bool overwrite);
     void persistDerived(const QVariantList& samples, const QString& scriptId, const QString& scriptHash);
@@ -105,7 +123,9 @@ private:
     void tickReplay();
     void loadReplayWindow();
     void syncClock();
+    void applyPendingCompare();
     static QVariantMap summaryToVariant(const perflens::sessions::SessionSummary& s);
+    static QVariantMap frameCompareToVariant(const perflens::sessions::FrameCompareResult& r);
 
     bool demonstration_{false};
     perflens::sessions::Recorder recorder_;
@@ -120,6 +140,9 @@ private:
     QVariantList library_;
     QString overlay_;
     QString last_error_;
+    QString startup_error_;
+    QString logged_operation_error_;
+    QString storage_state_;
     QString frame_capture_error_;
     QString replay_id_;
     bool replay_playing_{false};
@@ -131,6 +154,20 @@ private:
     QVariantList replay_diagnostics_;
     QVariantList replay_events_;
     QVariantMap compare_;
+    bool compare_busy_{false};
+    std::atomic<std::uint64_t> compare_gen_{0};
+    std::mutex compare_mutex_;
+    std::optional<perflens::sessions::FrameCompareResult> compare_pending_;
+    std::optional<perflens::sessions::FrameCompareResult> last_frame_compare_;
+    std::uint64_t compare_pending_gen_{0};
+    QString compare_a_;
+    QString compare_b_;
+    QString compare_stream_a_;
+    QString compare_stream_b_;
+    qint64 compare_a0_{0};
+    qint64 compare_a1_{0};
+    qint64 compare_b0_{0};
+    qint64 compare_b1_{0};
     QTimer replay_timer_;
     QTimer poll_timer_;
     QTimer clock_timer_;

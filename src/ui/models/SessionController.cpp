@@ -1,8 +1,10 @@
 #include "SessionController.hpp"
 
 #include "sessions/Export.hpp"
+#include "sessions/Sqlite.hpp"
 #include "core/Version.hpp"
 
+#include <QMetaObject>
 #include <QtGlobal>
 #include <algorithm>
 #include <chrono>
@@ -64,6 +66,15 @@ QVariantMap statsMap(const perflens::sessions::PersistenceStats& s) {
 
 } // namespace
 
+bool SessionController::operationFailed() const {
+    if (!last_error_.isEmpty() && last_error_ != startup_error_) return true;
+    if (exclusive()) {
+        const auto persisted = QString::fromStdString(recorder_.stats().last_error);
+        return !persisted.isEmpty() && persisted != startup_error_;
+    }
+    return false;
+}
+
 QVariantMap SessionController::summaryToVariant(const perflens::sessions::SessionSummary& s) {
     QVariantMap m;
     m.insert(QStringLiteral("id"), QString::fromStdString(s.id));
@@ -97,8 +108,21 @@ SessionController::SessionController(bool demonstration, QObject* parent)
     } else if (!recorder_.exclusive()) {
         last_error_ = QStringLiteral("sem escritor exclusivo");
     }
+    startup_error_ = last_error_;
+    if (!exclusive()) {
+        const bool update = storageSchema() > 0 && storageSchema() < requiredSchema()
+            && startup_error_.startsWith(QStringLiteral("Banco no schema "))
+            && startup_error_.endsWith(QStringLiteral("perflens --migrate-sessions"));
+        if (update) storage_state_ = QStringLiteral("update");
+        else if (startup_error_.startsWith(QStringLiteral("outra instância detém ")))
+            storage_state_ = QStringLiteral("locked");
+        else if (storageSchema() > requiredSchema()) storage_state_ = QStringLiteral("newer");
+        else storage_state_ = QStringLiteral("error");
+    }
+    if (storage_state_ == QLatin1String("error") || storage_state_ == QLatin1String("newer"))
+        std::clog << "Sessões: " << startup_error_.toStdString() << '\n';
 #ifdef PERFLENS_NATIVE_CAPTURE_ENABLED
-    if (!demonstration_ && qgetenv("PERFLENS_FRAME_CAPTURE") == QByteArrayLiteral("1")) {
+    if (!demonstration_) {
         std::string capture_error;
         auto capture = std::make_unique<perflens::frames::Capture>(recorder_);
         if (capture->start(capture_error)) {
@@ -113,17 +137,182 @@ SessionController::SessionController(bool demonstration, QObject* parent)
     replay_timer_.setInterval(250);
     QObject::connect(&replay_timer_, &QTimer::timeout, this, [this] { tickReplay(); });
     clock_timer_.setInterval(250);
-    QObject::connect(&clock_timer_, &QTimer::timeout, this, [this] { emit recordingChanged(); });
+    QObject::connect(&clock_timer_, &QTimer::timeout, this, [this] {
+        applyPendingCompare();
+        emit recordingChanged();
+    });
     poll_timer_.setInterval(1000);
     QObject::connect(&poll_timer_, &QTimer::timeout, this, [this] {
+        const QString fault = operationFailed() ? (!last_error_.isEmpty() && last_error_ != startup_error_
+            ? last_error_ : QString::fromStdString(recorder_.stats().last_error)) : QString{};
+        if (fault != logged_operation_error_) {
+            if (!fault.isEmpty()) std::clog << "Sessões: " << fault.toStdString() << '\n';
+            logged_operation_error_ = fault;
+        }
         emit recordingChanged();
         syncClock();
+        applyPendingCompare();
         if (overlay_ == QLatin1String("library")) {
             refreshLibrary();
         }
     });
     poll_timer_.start();
     refreshLibrary();
+}
+
+namespace {
+
+perflens::sessions::FrameReplayScope parseScope(const QString& text) {
+    perflens::sessions::FrameReplayScope s;
+    const auto p = text.split(QLatin1Char('/'));
+    if (p.size() >= 5) {
+        s.pid = p[0].toUInt();
+        s.process_start = p[1].toULongLong();
+        s.instance = p[2].toULongLong();
+        s.device = p[3].toULongLong();
+        s.queue = p[4].toULongLong();
+    }
+    return s;
+}
+
+std::uint64_t parseSwapchain(const QString& text) {
+    const auto p = text.split(QLatin1Char('/'));
+    return p.size() >= 6 ? p[5].toULongLong() : 0;
+}
+
+QVariant optVar(const std::optional<double>& v) {
+    return v ? QVariant(*v) : QVariant();
+}
+
+} // namespace
+
+QVariantMap SessionController::frameCompareToVariant(const perflens::sessions::FrameCompareResult& r) {
+    QVariantMap m;
+    m.insert(QStringLiteral("mode"), QStringLiteral("frames"));
+    m.insert(QStringLiteral("ok"), r.ok);
+    m.insert(QStringLiteral("error"), QString::fromStdString(r.error));
+    m.insert(QStringLiteral("costMs"), r.cost_ms);
+    m.insert(QStringLiteral("method"), QString::fromStdString(r.method_version));
+    m.insert(QStringLiteral("mixedSemantics"), r.mixed_semantics);
+    auto side = [](const perflens::sessions::FrameSideStats& s) {
+        QVariantMap o;
+        o.insert(QStringLiteral("id"), QString::fromStdString(s.summary.id));
+        o.insert(QStringLiteral("name"), QString::fromStdString(s.summary.name));
+        o.insert(QStringLiteral("origin"), QString::fromStdString(s.summary.origin));
+        o.insert(QStringLiteral("state"), QString::fromStdString(s.summary.state));
+        o.insert(QStringLiteral("application"), QString::fromStdString(s.summary.name));
+        o.insert(QStringLiteral("stream"), QString::fromStdString(s.stream.identity));
+        o.insert(QStringLiteral("durationNs"), QVariant::fromValue(qlonglong(s.summary.duration_ns)));
+        o.insert(QStringLiteral("coverage"), s.summary.coverage_ratio);
+        o.insert(QStringLiteral("drops"), QVariant::fromValue(qlonglong(s.summary.dropped_samples)));
+        o.insert(QStringLiteral("presentations"), QVariant::fromValue(qlonglong(s.presentations)));
+        o.insert(QStringLiteral("losses"), QVariant::fromValue(qlonglong(s.losses)));
+        o.insert(QStringLiteral("gaps"), QVariant::fromValue(qlonglong(s.gaps)));
+        o.insert(QStringLiteral("fps"), s.frametime.fps);
+        o.insert(QStringLiteral("intervalMs"), s.summary.interval_ms);
+        o.insert(QStringLiteral("fg"), QString::fromStdString(s.declared.fg));
+        o.insert(QStringLiteral("fgMul"), QString::fromStdString(s.declared.fg_mul));
+        o.insert(QStringLiteral("game"), QString::fromStdString(s.declared.game));
+        o.insert(QStringLiteral("api"), QString::fromStdString(s.declared.api));
+        o.insert(QStringLiteral("proton"), QString::fromStdString(s.declared.proton));
+        o.insert(QStringLiteral("preset"), QString::fromStdString(s.declared.preset));
+        o.insert(QStringLiteral("upscaler"), QString::fromStdString(s.declared.upscaler));
+        o.insert(QStringLiteral("outputRes"), QString::fromStdString(s.declared.output_res));
+        o.insert(QStringLiteral("scenario"), QString::fromStdString(s.declared.scenario));
+        o.insert(QStringLiteral("semantics"), QString::fromStdString(s.capture_semantics));
+        QVariantList env;
+        for (const auto& e : s.environment) {
+            env.push_back(QVariantMap{{QStringLiteral("key"), QString::fromStdString(e.key)},
+                                      {QStringLiteral("value"), QString::fromStdString(e.value)},
+                                      {QStringLiteral("source"), QString::fromStdString(e.source)}});
+        }
+        o.insert(QStringLiteral("env"), env);
+        QVariantList ft, t, pw, pwt;
+        for (auto v : s.series_ft_ms) ft.push_back(v);
+        for (auto v : s.series_t_s) t.push_back(v);
+        for (auto v : s.series_power_w) pw.push_back(v);
+        for (auto v : s.series_power_t_s) pwt.push_back(v);
+        o.insert(QStringLiteral("ft"), ft);
+        o.insert(QStringLiteral("t"), t);
+        o.insert(QStringLiteral("pw"), pw);
+        o.insert(QStringLiteral("pwt"), pwt);
+        return o;
+    };
+    m.insert(QStringLiteral("a"), side(r.a));
+    m.insert(QStringLiteral("b"), side(r.b));
+    QVariantList rows;
+    for (const auto& x : r.metrics) {
+        QVariantMap row;
+        row.insert(QStringLiteral("id"), QString::fromStdString(x.id));
+        row.insert(QStringLiteral("unit"), QString::fromStdString(x.unit));
+        row.insert(QStringLiteral("lowerBetter"), x.lower_better);
+        row.insert(QStringLiteral("a"), optVar(x.a));
+        row.insert(QStringLiteral("b"), optVar(x.b));
+        row.insert(QStringLiteral("abs"), optVar(x.abs_diff));
+        row.insert(QStringLiteral("pct"), optVar(x.pct_diff));
+        row.insert(QStringLiteral("note"), QString::fromStdString(x.note));
+        rows.push_back(row);
+    }
+    m.insert(QStringLiteral("metrics"), rows);
+    QVariantList comps;
+    for (const auto& c : r.comparability) {
+        comps.push_back(QVariantMap{{QStringLiteral("field"), QString::fromStdString(c.field)},
+                                    {QStringLiteral("a"), QString::fromStdString(c.a)},
+                                    {QStringLiteral("b"), QString::fromStdString(c.b)},
+                                    {QStringLiteral("status"), QString::fromStdString(c.status)}});
+    }
+    m.insert(QStringLiteral("comparability"), comps);
+    QStringList findings;
+    for (const auto& f : r.findings) {
+        findings.push_back(QString::fromStdString(f));
+    }
+    QStringList limits;
+    for (const auto& f : r.limitations) {
+        limits.push_back(QString::fromStdString(f));
+    }
+    m.insert(QStringLiteral("findings"), findings);
+    m.insert(QStringLiteral("limitations"), limits.join(QLatin1Char(' ')));
+    m.insert(QStringLiteral("limitList"), limits);
+    QVariantMap hist;
+    QVariantList densA, densB, edges, ecdfX, ecdfA, ecdfB;
+    for (auto v : r.histogram.density_a) densA.push_back(v);
+    for (auto v : r.histogram.density_b) densB.push_back(v);
+    for (auto v : r.histogram.edges_ms) edges.push_back(v);
+    for (auto v : r.histogram.ecdf_x_ms) ecdfX.push_back(v);
+    for (auto v : r.histogram.ecdf_a) ecdfA.push_back(v);
+    for (auto v : r.histogram.ecdf_b) ecdfB.push_back(v);
+    hist.insert(QStringLiteral("densityA"), densA);
+    hist.insert(QStringLiteral("densityB"), densB);
+    hist.insert(QStringLiteral("edges"), edges);
+    hist.insert(QStringLiteral("ecdfX"), ecdfX);
+    hist.insert(QStringLiteral("ecdfA"), ecdfA);
+    hist.insert(QStringLiteral("ecdfB"), ecdfB);
+    m.insert(QStringLiteral("hist"), hist);
+    m.insert(QStringLiteral("context"), r.ok ? QStringLiteral("frames") : QStringLiteral("insufficient"));
+    return m;
+}
+
+void SessionController::applyPendingCompare() {
+    std::optional<perflens::sessions::FrameCompareResult> got;
+    std::uint64_t gen = 0;
+    {
+        std::lock_guard lock(compare_mutex_);
+        if (!compare_pending_) {
+            return;
+        }
+        gen = compare_pending_gen_;
+        got = std::move(compare_pending_);
+        compare_pending_.reset();
+    }
+    if (gen != compare_gen_.load()) {
+        return;
+    }
+    last_frame_compare_ = got;
+    compare_ = frameCompareToVariant(*got);
+    compare_busy_ = false;
+    last_error_ = QString::fromStdString(got->error);
+    emit compareChanged();
+    emit recordingChanged();
 }
 
 void SessionController::onTick(const perflens::core::TelemetrySnapshot& snapshot,
@@ -270,6 +459,15 @@ void SessionController::renameSession(const QString& id, const QString& name) {
 
 bool SessionController::deleteSession(const QString& id, bool confirmed) {
     if (!confirmed) {
+        return false;
+    }
+    // A sessão em gravação nunca é excluída.
+    const auto state = recorder_.state();
+    using perflens::sessions::RecorderState;
+    if ((state == RecorderState::Recording || state == RecorderState::Paused || state == RecorderState::Finalizing)
+        && recorder_.current().id == id.toStdString()) {
+        last_error_ = QStringLiteral("Uma sessão em gravação não pode ser excluída.");
+        emit recordingChanged();
         return false;
     }
     std::string error;
@@ -424,10 +622,125 @@ void SessionController::compare(const QString& a, const QString& b, const QStrin
         rows.push_back(row);
     }
     m.insert(QStringLiteral("rows"), rows);
+    m.insert(QStringLiteral("mode"), QStringLiteral("telemetry"));
     compare_ = std::move(m);
     overlay_ = QStringLiteral("compare");
     emit compareChanged();
     emit overlayChanged();
+}
+
+void SessionController::compareFrames(const QString& a, const QString& b, const QString& streamA,
+                                      const QString& streamB, qint64 a0, qint64 a1, qint64 b0, qint64 b1) {
+    compare_a_ = a;
+    compare_b_ = b;
+    compare_stream_a_ = streamA;
+    compare_stream_b_ = streamB;
+    compare_a0_ = a0;
+    compare_a1_ = a1;
+    compare_b0_ = b0;
+    compare_b1_ = b1;
+    overlay_ = QStringLiteral("compare");
+    compare_busy_ = true;
+    QVariantMap busy = compare_;
+    busy.insert(QStringLiteral("mode"), QStringLiteral("frames"));
+    busy.insert(QStringLiteral("busy"), true);
+    compare_ = busy;
+    emit overlayChanged();
+    emit compareChanged();
+    const auto gen = ++compare_gen_;
+    const bool demo_ids = a.startsWith(QLatin1String("demo:"));
+    auto req = perflens::sessions::FrameCompareRequest{};
+    req.session_a = a.toStdString();
+    req.session_b = b.toStdString();
+    req.stream_a = parseScope(streamA);
+    req.stream_b = parseScope(streamB);
+    req.swapchain_a = parseSwapchain(streamA);
+    req.swapchain_b = parseSwapchain(streamB);
+    req.a0 = a0;
+    req.a1 = a1;
+    req.b0 = b0;
+    req.b1 = b1;
+    const auto scene = demo_ids ? a.mid(5).toStdString() : std::string{};
+    const auto* store = &recorder_.store();
+    std::thread([this, gen, req, scene, store] {
+        perflens::sessions::FrameCompareResult r;
+        if (!scene.empty()) {
+            r = perflens::sessions::demo_frame_compare(scene);
+        } else {
+            r = perflens::sessions::compare_frame_sessions(*store, req);
+        }
+        std::lock_guard lock(compare_mutex_);
+        if (gen != compare_gen_.load()) {
+            return;
+        }
+        compare_pending_ = std::move(r);
+        compare_pending_gen_ = gen;
+        QMetaObject::invokeMethod(this, [this] { applyPendingCompare(); }, Qt::QueuedConnection);
+    }).detach();
+}
+
+void SessionController::swapFrameCompare() {
+    compareFrames(compare_b_, compare_a_, compare_stream_b_, compare_stream_a_, compare_b0_, compare_b1_,
+                  compare_a0_, compare_a1_);
+}
+
+QVariantList SessionController::listFrameStreams(const QString& id) const {
+    QVariantList out;
+    std::string error;
+    perflens::sessions::SqliteDb db;
+    if (!db.open(recorder_.store().db_path(), SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, error)) {
+        return out;
+    }
+    for (const auto& s : perflens::sessions::list_frame_streams(db.get(), id.toStdString())) {
+        QVariantMap m;
+        m.insert(QStringLiteral("identity"), QString::fromStdString(s.identity));
+        m.insert(QStringLiteral("presentations"), QVariant::fromValue(qlonglong(s.presentations)));
+        m.insert(QStringLiteral("firstNs"), QVariant::fromValue(qlonglong(s.first_ns)));
+        m.insert(QStringLiteral("lastNs"), QVariant::fromValue(qlonglong(s.last_ns)));
+        out.push_back(m);
+    }
+    return out;
+}
+
+bool SessionController::setDeclaredGraphics(const QString& id, const QVariantMap& fields) {
+    perflens::sessions::DeclaredGraphics g;
+    auto take = [&](const char* k) { return fields.value(QLatin1String(k)).toString().toStdString(); };
+    g.game = take("game");
+    g.api = take("api");
+    g.proton = take("proton");
+    g.output_res = take("outputRes");
+    g.internal_res = take("internalRes");
+    g.preset = take("preset");
+    g.upscaler = take("upscaler");
+    g.quality = take("quality");
+    g.fg = take("fg");
+    g.fg_mul = take("fgMul");
+    g.optiscaler = take("optiscaler");
+    g.optiscaler_ver = take("optiscalerVer");
+    g.vsync = take("vsync");
+    g.fps_limit = take("fpsLimit");
+    g.rt = take("rt");
+    g.scenario = take("scenario");
+    g.notes = take("notes");
+    std::string error;
+    const bool ok = perflens::sessions::merge_declared_graphics(recorder_.store(), id.toStdString(), g, error);
+    last_error_ = QString::fromStdString(error);
+    emit recordingChanged();
+    return ok;
+}
+
+bool SessionController::exportFrameCompare(const QString& path, const QString& format, bool overwrite) {
+    if (!last_frame_compare_) {
+        last_error_ = QStringLiteral("nenhuma comparação de frames");
+        emit recordingChanged();
+        return false;
+    }
+    std::string error;
+    const bool ok = perflens::sessions::export_frame_compare(*last_frame_compare_, path.toStdString(),
+                                                            format.toStdString(), overwrite, error);
+    last_error_ = QString::fromStdString(error);
+    emit recordingChanged();
+    return ok;
 }
 
 bool SessionController::exportCsv(const QString& id, const QString& path, bool overwrite) {

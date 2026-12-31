@@ -34,6 +34,7 @@ std::int64_t mono_ns(std::chrono::steady_clock::time_point t) {
 
 std::uint64_t persist_bytes(const PersistSnapshot& snap) {
     std::uint64_t n = 256 + snap.frames.capacity() * sizeof(FrameObservation);
+    for (const auto& p : snap.producers) n += 64 + p.comm.size() + p.declared_app.size();
     for (const auto& s : snap.samples) {
         n += 80 + s.metric_id.size() + s.entity.size() + s.unit.size() + s.status.size()
             + s.freshness.size() + s.reason.size();
@@ -67,7 +68,11 @@ Recorder::~Recorder() { close(); }
 
 bool Recorder::open(std::string& error) {
     const auto paths = demonstration_ ? demo_paths() : live_paths();
-    if (!store_.open(paths, true, error)) {
+    // Migrar um banco existente exige pedido explícito (perflens --migrate-sessions).
+    const char* consent = std::getenv("PERFLENS_MIGRATE_SESSIONS");
+    // O banco de demonstração só contém dados sintéticos: migra sozinho, com backup.
+    const bool migrate = demonstration_ || (consent && std::string_view(consent) == "1");
+    if (!store_.open(paths, true, error, migrate)) {
         const std::string exclusive_error = error;
         std::string read_error;
         (void)store_.open(paths, false, read_error);
@@ -145,6 +150,7 @@ bool Recorder::start(std::string name, std::string description, WorkloadMeta wor
         frame_epoch_ = 1;
         frame_floor_ns_ = frames::monotonic_ns();
         frame_accepting_ = true;
+        announced_producers_.clear();
         stats_.useful_bytes = 0;
         rec_origin_ = std::chrono::steady_clock::now();
         pause_accum_ns_ = 0;
@@ -199,7 +205,7 @@ void Recorder::enqueue(Item item, bool droppable) {
     cv_.notify_one();
 }
 
-bool Recorder::ingest_frames(std::vector<FrameObservation> observations) {
+bool Recorder::ingest_frames(std::vector<FrameObservation> observations, std::vector<ProducerRecord> producers) {
     if (observations.empty() || observations.size() > 256) return false;
     std::lock_guard lock(mutex_);
     if (!frame_accepting_ || state_ != RecorderState::Recording) return false;
@@ -213,12 +219,18 @@ bool Recorder::ingest_frames(std::vector<FrameObservation> observations) {
         batch.rel_ns = std::max(batch.rel_ns, static_cast<std::int64_t>(f.call.enter_ns) - origin_ns_);
     }
     batch.frames = std::move(observations);
+    // Cada produtor é gravado uma vez por sessão.
+    std::erase_if(producers, [&](const auto& p) {
+        return announced_producers_.contains({p.pid, p.process_start});
+    });
+    batch.producers = std::move(producers);
     const auto bytes = persist_bytes(batch);
     if (samples_.size() >= kQueueLimit || bytes > kQueueMemoryBytes - queue_bytes_) {
         stats_.frames_dropped += batch.frames.size();
         ++frame_epoch_;
         return false;
     }
+    for (const auto& p : batch.producers) announced_producers_.emplace(p.pid, p.process_start);
     queue_bytes_ += bytes;
     samples_.emplace_back(std::move(batch));
     stats_.queue_depth = static_cast<int>(samples_.size() + controls_.size());

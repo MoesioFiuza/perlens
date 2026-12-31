@@ -4,13 +4,17 @@ Todos os coletores leem ficheiros virtuais com `open(O_RDONLY)`. Não há escrit
 
 ## Agendamento
 
-Intervalo base do `CollectionScheduler`: **1000 ms**. `std::jthread` + `stop_token`. Não há compensação em rajada de intervalos perdidos.
+O `CollectionScheduler` mantém o intervalo do perfil (1000 ms normal, 250 ms gráfico). Grupos independentes marcam `Reused` quando o período do grupo ainda não venceu; amostras reutilizadas não entram na história.
 
-| Grupo | Frequência |
-| --- | --- |
-| CPU, memória, GPU, armazenamento, rede | 1000 ms |
-| Sensores e processos | 2000 ms (a cada 2 ticks) |
-| Inventário / topologia | descoberta inicial; CPU redescobre se a lista estiver vazia |
+| Grupo | Perfil normal | Perfil gráfico |
+| --- | --- | --- |
+| CPU, GPU (utilização), armazenamento | 1000 ms | 250 ms |
+| RAM, VRAM/GTT | 1000 ms | 500 ms |
+| Rede, política de CPU | 1000 ms / 5 s | 1000 ms / 5 s (sem aumento) |
+| Ligação PCIe | 10 s | 10 s |
+| Sensores hwmon e térmico da GPU | 2000 ms | 1000 ms |
+| Processos | 2000 ms | 2000 ms |
+| Inventário de sensores | 30 s | 30 s |
 
 A UI coalese snapshots: só o mais recente é aplicado se a thread gráfica atrasar.
 

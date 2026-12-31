@@ -13,6 +13,7 @@
 #include <deque>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stop_token>
 #include <string>
 #include <thread>
@@ -43,7 +44,7 @@ public:
                 const std::vector<diagnostics::DiagnosticRecord>& diagnostics,
                 const std::vector<temporal::TemporalEvent>& events);
     void ingest_derived(std::vector<PersistSample> samples);
-    bool ingest_frames(std::vector<FrameObservation> observations);
+    bool ingest_frames(std::vector<FrameObservation> observations, std::vector<ProducerRecord> producers = {});
 
     [[nodiscard]] RecorderState state() const;
     [[nodiscard]] PersistenceStats stats() const;
@@ -80,6 +81,7 @@ private:
     std::int64_t origin_ns_{0};
     std::uint64_t frame_epoch_{}, frame_floor_ns_{};
     bool frame_accepting_{false};
+    std::set<std::pair<std::uint32_t, std::uint64_t>> announced_producers_;
     PersistenceStats stats_{};
     mutable std::mutex mutex_;
     std::condition_variable cv_;

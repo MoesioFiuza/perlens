@@ -3,14 +3,18 @@
 #include "core/telemetry/TelemetrySnapshot.hpp"
 #include "platform/linux/Counters.hpp"
 
+#include <vector>
+
 namespace perflens::collectors {
 
 class MemoryCollector {
 public:
     void collect(core::TelemetrySnapshot& snapshot);
+    void emit_cached(core::TelemetrySnapshot& snapshot);
     [[nodiscard]] int last_read_failures() const noexcept { return read_failures_; }
 
 private:
+    std::vector<core::MetricSample> last_samples_;
 
     platform::linuxos::CounterSample swap_in_{};
     platform::linuxos::CounterSample swap_out_{};

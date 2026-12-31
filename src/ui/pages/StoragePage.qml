@@ -109,16 +109,16 @@ PageScaffold {
                                 font.pixelSize: Theme.meta
                             }
                             Text {
-                                text: (modelData.disk.readLatencyMs > 0 ? modelData.disk.readLatencyMs.toFixed(2) : "—")
+                                text: (modelData.disk.readLatencyMs > 0 ? Format.number(modelData.disk.readLatencyMs, 2) : "—")
                                       + " / "
-                                      + (modelData.disk.writeLatencyMs > 0 ? modelData.disk.writeLatencyMs.toFixed(2) : "—")
+                                      + (modelData.disk.writeLatencyMs > 0 ? Format.number(modelData.disk.writeLatencyMs, 2) : "—")
                                       + " ms"
                                 color: Theme.textSecondary
                                 font.family: Theme.fontMono
                                 font.pixelSize: Theme.meta
                             }
                             Text {
-                                text: "fila " + (modelData.disk.queueDepth >= 0 ? modelData.disk.queueDepth.toFixed(2) : "—")
+                                text: "fila " + (modelData.disk.queueDepth >= 0 ? Format.number(modelData.disk.queueDepth, 2) : "—")
                                 color: Theme.textSecondary
                                 font.family: Theme.fontMono
                                 font.pixelSize: Theme.meta
@@ -129,8 +129,8 @@ PageScaffold {
                                     const raw = modelData.disk.busyRatioRaw
                                     if (vis < 0)
                                         return "ocupação —"
-                                    const extra = (raw > 100.5) ? ("  bruto " + raw.toFixed(0) + " %") : ""
-                                    return "ocupação " + vis.toFixed(0) + " %" + extra
+                                    const extra = (raw > 100.5) ? ("  bruto " + Format.number(raw, 0) + " %") : ""
+                                    return "ocupação " + Format.number(vis, 0) + " %" + extra
                                 }
                                 color: Theme.text
                                 font.family: Theme.fontMono
@@ -138,7 +138,7 @@ PageScaffold {
                             }
                             Text {
                                 visible: modelData.disk.temperatureAvailable
-                                text: modelData.disk.temperature.toFixed(0) + " °C"
+                                text: Format.number(modelData.disk.temperature, 0) + " °C"
                                 color: Theme.textSecondary
                                 font.family: Theme.fontMono
                                 font.pixelSize: Theme.meta

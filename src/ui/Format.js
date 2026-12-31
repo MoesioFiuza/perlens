@@ -1,5 +1,51 @@
 .pragma library
 
+function number(value, digits = 1) {
+    if (value === undefined || value === null || value === "" || !Number.isFinite(Number(value)))
+        return "—"
+    return Number(value).toLocaleString(Qt.locale(), "f", digits)
+}
+
+function measure(value, unit, digits = 1) {
+    const text = number(value, digits)
+    return text === "—" || !unit ? text : text + " " + unit
+}
+
+function percent(ratio, digits = 1) {
+    return measure(ratio === null || ratio === undefined || ratio === "" ? undefined : ratio * 100, "%", digits)
+}
+
+function metricName(id, fallback) {
+    const names = {
+        "fps.mean": qsTr("FPS médio"), "fps.1pct_low": qsTr("1% Low"),
+        "fps.0.1pct_low": qsTr("0,1% Low"), "frametime.ms": qsTr("Frametime"),
+        "frametime.mean": qsTr("Frametime médio"), "frametime.median": qsTr("Frametime mediano"),
+        "frametime.p95": qsTr("Frametime P95"), "frametime.p99": qsTr("Frametime P99"),
+        "frametime.p99.9": qsTr("Frametime P99,9"), "frametime.stddev": qsTr("Desvio do frametime"),
+        "frametime.mad": qsTr("MAD do frametime"), "events.per_min": qsTr("Eventos/min"),
+        "time.above_33ms": qsTr("Tempo acima de 33 ms"), "presentations": qsTr("Apresentações"),
+        "losses": qsTr("Perdas"), "coverage": qsTr("Cobertura"),
+        "cpu.utilization": qsTr("Utilização da CPU"), "gpu.utilization": qsTr("Utilização da GPU"),
+        "cpu.frequency": qsTr("Frequência da CPU"), "gpu.temperature": qsTr("Temperatura da GPU"),
+        "gpu.temperature.junction": qsTr("Hotspot da GPU"), "cpu.temperature.package": qsTr("Temperatura da CPU"),
+        "vram.used_ratio": qsTr("Uso de VRAM"), "memory.used_ratio": qsTr("Uso de RAM"),
+        "cpu.pressure.some.avg10": qsTr("Pressão da CPU"),
+        "memory.pressure.some.avg10": qsTr("Pressão de memória"),
+        "memory.pressure.full.avg10": qsTr("Pressão total de memória"),
+        "storage.pressure.some.avg10": qsTr("Pressão de armazenamento"),
+        "storage.read_bytes_per_s": qsTr("Leitura de disco"),
+        "network.rx_bytes_per_s": qsTr("Recepção de rede"),
+        "network.tx_bytes_per_s": qsTr("Envio de rede"),
+        "gtt.used_ratio": qsTr("Uso de GTT"),
+        "cpu.energy.package_watts": qsTr("Potência da CPU"),
+        "gpu.power": qsTr("Potência da GPU"), "gpu.power.mean": qsTr("Potência média da GPU"),
+        "gpu.power.max": qsTr("Potência máxima da GPU"), "gpu.energy": qsTr("Energia da GPU"),
+        "gpu.presents_per_j": qsTr("Apresentações por joule"), "gpu.j_per_present": qsTr("Energia por apresentação"),
+        "cpu.power.mean": qsTr("Potência média da CPU")
+    }
+    return Object.prototype.hasOwnProperty.call(names, id) ? names[id] : (fallback || qsTr("Métrica"))
+}
+
 function bytes(value) {
     if (value === undefined || value === null || !(value >= 0))
         return "—"
@@ -10,8 +56,7 @@ function bytes(value) {
         v /= 1024
         ++i
     }
-    const digits = v >= 100 ? 0 : (v >= 10 ? 1 : 2)
-    return Number(v).toFixed(digits).replace(".", ",") + " " + units[i]
+    return measure(v, units[i], i === 0 || v >= 100 ? 0 : (v >= 10 ? 1 : 2))
 }
 
 function rate(value) {
@@ -21,17 +66,17 @@ function rate(value) {
 }
 
 function duration(seconds) {
-    if (!(seconds >= 0))
+    if (seconds === null || !Number.isFinite(seconds) || seconds < 0)
         return "—"
     const s = Math.floor(seconds)
     const h = Math.floor(s / 3600)
     const m = Math.floor((s % 3600) / 60)
     const r = s % 60
     if (h > 0)
-        return h + "h " + String(m).padStart(2, "0") + "m"
+        return qsTr("%1 h %2 min").arg(number(h, 0)).arg(number(m, 0))
     if (m > 0)
-        return m + "m " + String(r).padStart(2, "0") + "s"
-    return r + "s"
+        return qsTr("%1 min %2 s").arg(number(m, 0)).arg(number(r, 0))
+    return measure(r, "s", 0)
 }
 
 function metricAvailable(metric) {

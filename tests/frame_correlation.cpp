@@ -1,8 +1,10 @@
+#include "core/time/MonotonicClock.hpp"
 #include "frames/Investigate.hpp"
 
 #include <cmath>
 #include <iostream>
 #include <string_view>
+#include <vector>
 
 using perflens::frames::demo_bundle;
 using perflens::frames::investigate;
@@ -125,6 +127,40 @@ int main() {
         q.clocks_aligned = false;
         auto r = investigate(q);
         expect(r.hypotheses.empty(), "refuse mismatched clocks");
+    }
+    {
+        const auto clocks = perflens::core::check_clock_domain();
+        expect(clocks.same_domain, "CLOCK_MONOTONIC sandwich with steady_clock");
+        expect(clocks.spread_ns >= 0 && clocks.spread_ns < 10'000'000, "sandwich spread under 10 ms");
+    }
+    {
+        using perflens::temporal::SamplePoint;
+        std::vector<SamplePoint> ft;
+        std::vector<SamplePoint> hw;
+        for (int i = 0; i < 40; ++i) {
+            const auto t = static_cast<std::int64_t>(i) * 250'000'000;
+            const double v = 12.0 + static_cast<double>((i * 5) % 11) + static_cast<double>(i % 3);
+            ft.push_back({t, v});
+            hw.push_back({t, i >= 2 ? ft[static_cast<std::size_t>(i - 2)].value : 20.0});
+        }
+        const auto r = perflens::frames::associate("gpu.utilization", ft, hw, 250'000'000);
+        expect(r.valid, "lag series valid at lag 0 stats");
+        expect(r.lag_steps == 0 || r.lag_steps == 2, "unique lag annotated or lag 0 if acf blocks scan");
+        expect(r.limitation.find("causalidade") != std::string::npos, "lag does not claim causality");
+    }
+    {
+        const auto thermal = investigate(demo_bundle("thermal").query);
+        const auto* h = hyp(thermal, "thermal.power");
+        expect(h && h->interpretation.find("throttling") != std::string::npos, "temp is not throttling");
+        const auto vram = investigate(demo_bundle("vram").query);
+        const auto* v = hyp(vram, "vram.pressure");
+        expect(v && v->interpretation.find("paging") != std::string::npos, "vram is not paging");
+        const auto gpu = investigate(demo_bundle("gpu").query);
+        const auto* c = hyp(gpu, "gpu.limit");
+        expect(c && c->interpretation.find("isolada") != std::string::npos, "util is not bottleneck alone");
+        const auto none = investigate(demo_bundle("none").query);
+        const auto* p = hyp(none, "cadence.limited");
+        expect(p && p->interpretation.find("VSync") != std::string::npos, "cadence is not vsync");
     }
     std::cout << (fails ? "frame_correlation FAIL\n" : "frame_correlation ok\n");
     return fails ? 1 : 0;

@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Controls
 import PerfLens
 
 Item {
@@ -9,6 +10,10 @@ Item {
     property string secondary: ""
     property int align: Text.AlignHCenter
     property int valueSize: Theme.metric
+
+    HoverHandler { id: metricHover }
+    ToolTip.visible: metricHover.hovered && !!root.metric && !root.metric.available && !!root.metric.reason
+    ToolTip.text: root.metric ? (root.metric.reason || "") : ""
 
     implicitHeight: col.implicitHeight
     implicitWidth: 160
@@ -45,7 +50,7 @@ Item {
                 Layout.maximumWidth: root.width > 0 ? root.width : 200
             }
             Text {
-                text: root.metric && root.metric.unit ? root.metric.unit : ""
+                text: root.metric && root.metric.available && root.metric.unit ? root.metric.unit : ""
                 color: Theme.textSecondary
                 font.family: Theme.fontMono
                 font.pixelSize: Theme.subtitle
@@ -56,7 +61,7 @@ Item {
         Text {
             visible: (root.secondary && root.secondary.length) || (root.metric && !root.metric.available)
             text: root.metric && !root.metric.available
-                  ? (root.metric.reason || I18n.unavailable)
+                  ? I18n.unavailable
                   : root.secondary
             color: root.metric && !root.metric.available ? Theme.unavailable : Theme.textSecondary
             font.family: Theme.fontUi

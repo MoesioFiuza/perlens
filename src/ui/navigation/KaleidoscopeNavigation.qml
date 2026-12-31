@@ -67,7 +67,7 @@ Item {
         }
         if (cap > 0) {
             return {
-                display: (100.0 * used / cap).toFixed(1),
+                display: (100.0 * used / cap).toLocaleString(Qt.locale(), "f", 1),
                 unit: "%",
                 available: true,
                 reason: "",

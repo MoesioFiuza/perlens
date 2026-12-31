@@ -62,11 +62,13 @@ void CommandController::rebuild() {
                             QObject::tr("Captura"), QString(), recording || paused));
     catalog_.push_back(make(QStringLiteral("session.library"), QObject::tr("Sessões"),
                             QObject::tr("Sessão"), QString(), true));
-    catalog_.push_back(make(QStringLiteral("session.compare"), QObject::tr("Comparação A/B"),
+    catalog_.push_back(make(QStringLiteral("session.compare"), QObject::tr("Comparar sessões"),
                             QObject::tr("Sessão"), QString(), true));
     catalog_.push_back(make(QStringLiteral("lua.open"), QObject::tr("Lua Studio"),
                             QObject::tr("Ferramentas"), QString(), true));
     catalog_.push_back(make(QStringLiteral("frames.trace"), QObject::tr("Frame Trace"),
+                            QObject::tr("Ferramentas"), QString(), sessions_ != nullptr));
+    catalog_.push_back(make(QStringLiteral("frames.hub"), QObject::tr("Capture Hub"),
                             QObject::tr("Ferramentas"), QString(), sessions_ != nullptr));
     catalog_.push_back(make(QStringLiteral("collect.pause"),
                             telemetry_ && telemetry_->collectionPaused() ? QObject::tr("Retomar coleta")
@@ -75,7 +77,7 @@ void CommandController::rebuild() {
     catalog_.push_back(make(QStringLiteral("collect.background"), QObject::tr("Coleta em segundo plano"),
                             QObject::tr("Sistema"), QString(), settings_ != nullptr));
     catalog_.push_back(make(QStringLiteral("collect.graphic"),
-                            settings_ && settings_->graphicProfile() ? QObject::tr("Perfil normal de coleta")
+                            settings_ && settings_->graphicProfile() ? QObject::tr("Perfil padrão")
                                                                      : QObject::tr("Perfil gráfico"),
                             QObject::tr("Sistema"), QString(), settings_ != nullptr));
     catalog_.push_back(make(QStringLiteral("view.theme"),
@@ -215,8 +217,16 @@ void CommandController::execute(const QString& id) {
     } else if (id == QLatin1String("frames.trace") && sessions_) {
         sessions_->setOverlay(sessions_->overlay() == QLatin1String("frames") ? QString()
                                                                              : QStringLiteral("frames"));
+    } else if (id == QLatin1String("frames.hub") && sessions_) {
+        sessions_->setOverlay(sessions_->overlay() == QLatin1String("hub") ? QString()
+                                                                          : QStringLiteral("hub"));
     } else if (id == QLatin1String("session.compare") && sessions_) {
-        sessions_->setOverlay(QStringLiteral("compare"));
+        if (sessions_->demonstration()) {
+            sessions_->compareFrames(QStringLiteral("demo:fps_gain"), QStringLiteral("demo:fps_gain"),
+                                     QString(), QString(), 0, 0, 0, 0);
+        } else {
+            sessions_->setOverlay(QStringLiteral("library"));
+        }
     } else if (id == QLatin1String("lua.open") && lua_) {
         lua_->setOpen(!lua_->open());
     } else if (id == QLatin1String("collect.pause") && telemetry_) {

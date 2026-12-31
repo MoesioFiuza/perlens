@@ -21,6 +21,8 @@ Item {
         spacing: Theme.space16
 
         Text {
+            Layout.fillWidth: true
+            elide: Text.ElideRight
             text: telemetry.distribution
             color: Theme.textSecondary
             font.family: Theme.fontMono
@@ -41,24 +43,18 @@ Item {
             font.pixelSize: Theme.meta
         }
 
-        Item { Layout.fillWidth: true }
-
         StatusIndicator {
             status: telemetry.collectionPaused ? "paused" : telemetry.collectionState
-            label: telemetry.collectionPaused ? I18n.collectionPaused : telemetry.collectionState
+            label: telemetry.collectionPaused ? I18n.collectionPaused
+                : telemetry.demonstration ? I18n.demonstration
+                : telemetry.collectionState === "live" ? I18n.live
+                : telemetry.collectionState === "not-implemented" ? I18n.unavailable : qsTr("Iniciando")
         }
         Text {
             text: telemetry.intervalMs + " ms"
             color: Theme.textSecondary
             font.family: Theme.fontMono
             font.pixelSize: Theme.meta
-        }
-        Text {
-            text: I18n.readOnly
-            color: Theme.accent
-            font.family: Theme.fontMono
-            font.pixelSize: Theme.meta
-            font.letterSpacing: 1.6
         }
     }
 }

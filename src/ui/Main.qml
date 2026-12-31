@@ -175,6 +175,10 @@ ApplicationWindow {
                 commands.paletteOpen = false
             else if (commands.coreOpen)
                 commands.coreOpen = false
+            else if (session.overlay === "library")
+                session.setOverlay("")
+            else if (session.overlay === "performance")
+                session.setOverlay("library")
             else if (session.overlay === "frames") {
                 session.setOverlay("")
                 kaleido.focusSlot(root.currentPanel, Qt.OtherFocusReason)
@@ -214,9 +218,21 @@ ApplicationWindow {
     }
     Loader {
         anchors.fill: parent
+        z: 20
+        active: session.overlay === "performance"
+        sourceComponent: PerformanceComparison {}
+    }
+    Loader {
+        anchors.fill: parent
         z: 21
         active: session.overlay === "frames"
         sourceComponent: FrameTrace { onClosed: kaleido.focusSlot(root.currentPanel, Qt.OtherFocusReason) }
+    }
+    Loader {
+        anchors.fill: parent
+        z: 21
+        active: session.overlay === "hub"
+        sourceComponent: CaptureHub {}
     }
     Loader {
         anchors.fill: parent

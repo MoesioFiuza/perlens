@@ -23,3 +23,14 @@ Não criar commit nem push sem autorização explícita. Não substituir um `ori
 ## Privacidade
 
 Não versionar `.cursor/`, `.claude/`, credenciais, `.env`, bancos Live, WAL/SHM, logs pessoais nem artefatos de compilação.
+
+## Revisão editorial e visual obrigatória
+
+Todo ciclo que introduzir ou alterar interfaces deve seguir `docs/UI_STYLE_GUIDE.md`.
+Antes da entrega, revisar legibilidade, hierarquia da informação, estados operacionais,
+textos redundantes e consistência editorial em temas claro e escuro, inclusive no
+tamanho mínimo suportado. Verificar estados vazios, carregamento, restrições e falhas.
+Preservar a distinção entre dado ausente e zero, origem dos dados e incerteza.
+
+Compilação não conclui a revisão visual. Registrar o que foi verificado no ambiente
+isolado e o que ainda depende de homologação no desktop.

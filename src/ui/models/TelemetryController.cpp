@@ -145,6 +145,10 @@ void TelemetryController::setIntervalMs(int ms) {
     emit snapshotChanged();
 }
 
+void TelemetryController::setGraphicProfile(bool enabled) {
+    linux_.set_graphic_profile(enabled);
+}
+
 std::vector<std::pair<std::int64_t, double>> TelemetryController::copyHistory(const std::string& id) const {
     const auto values = history_.values(id);
     const auto times = history_.times(id);
@@ -284,7 +288,7 @@ QVariantMap TelemetryController::metricToVariant(const perflens::core::MetricSam
     map.insert(QStringLiteral("available"), sample->has_value());
     if (sample->has_value()) {
         map.insert(QStringLiteral("value"), sample->value);
-        const QLocale loc(QLocale::Portuguese, QLocale::Brazil);
+        const QLocale loc;
         const auto num = [&](double v, int digits) { return loc.toString(v, 'f', digits); };
         QString display;
         if (sample->unit == "%" || sample->unit == "°C" || sample->unit == "W" || sample->unit == "V") {
@@ -487,6 +491,7 @@ void TelemetryController::publishTemporal() {
         row.insert(QStringLiteral("pearson"), c.pearson);
         row.insert(QStringLiteral("spearman"), c.spearman);
         row.insert(QStringLiteral("lag"), c.lag_steps);
+        row.insert(QStringLiteral("lagSeconds"), c.lag_seconds);
         row.insert(QStringLiteral("pairs"), int(c.pairs));
         row.insert(QStringLiteral("valid"), c.valid);
         row.insert(QStringLiteral("reason"), QString::fromStdString(c.reason));
@@ -569,6 +574,20 @@ void TelemetryController::applySnapshot(perflens::core::TelemetrySnapshot snapsh
     inst.insert(QStringLiteral("selfCpuAvailable"), snapshot.stats.self_cpu_available);
     inst.insert(QStringLiteral("selfRss"), snapshot.stats.self_rss_bytes);
     inst.insert(QStringLiteral("selfRssAvailable"), snapshot.stats.self_rss_available);
+    inst.insert(QStringLiteral("selfPss"), snapshot.stats.self_pss_bytes);
+    inst.insert(QStringLiteral("selfPssAvailable"), snapshot.stats.self_pss_available);
+    inst.insert(QStringLiteral("selfWrite"), snapshot.stats.self_write_bytes);
+    inst.insert(QStringLiteral("selfWritePerS"), snapshot.stats.self_write_bytes_per_s);
+    inst.insert(QStringLiteral("selfWriteAvailable"), snapshot.stats.self_write_available);
+    QVariantList threads;
+    for (const auto& th : snapshot.stats.threads) {
+        QVariantMap row;
+        row.insert(QStringLiteral("name"), QString::fromStdString(th.name));
+        row.insert(QStringLiteral("tid"), qulonglong(th.tid));
+        row.insert(QStringLiteral("cpu"), th.percent);
+        threads.push_back(row);
+    }
+    inst.insert(QStringLiteral("threads"), threads);
     inst.insert(QStringLiteral("engineMs"), snapshot.stats.engine_duration_ms);
     inst.insert(QStringLiteral("engineDeferred"), snapshot.stats.engine_deferred);
     inst.insert(QStringLiteral("luaMs"), snapshot.stats.lua_duration_ms);
@@ -702,7 +721,7 @@ void TelemetryController::applySnapshot(perflens::core::TelemetrySnapshot snapsh
         map.insert(QStringLiteral("value"), sensor.value);
         map.insert(QStringLiteral("display"),
                    sensor.status == perflens::core::MetricStatus::Available
-                       ? QLocale(QLocale::Portuguese, QLocale::Brazil).toString(sensor.value, 'f', 1)
+                       ? QLocale().toString(sensor.value, 'f', 1)
                        : QStringLiteral("—"));
         map.insert(QStringLiteral("status"),
                    QString::fromUtf8(perflens::core::to_string(sensor.status).data()));

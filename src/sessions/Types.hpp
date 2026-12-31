@@ -10,11 +10,12 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace perflens::sessions {
 
-inline constexpr int kSchemaVersion = 3;
+inline constexpr int kSchemaVersion = 4;
 inline constexpr std::uint64_t kGlobalBudgetBytes = 1024ull * 1024ull * 1024ull;
 inline constexpr std::uint64_t kSessionBudgetBytes = 256ull * 1024ull * 1024ull;
 inline constexpr std::int64_t kMaxDurationNs = 2ll * 3600ll * 1'000'000'000ll;
@@ -182,6 +183,74 @@ struct FrameReplayScope {
     std::uint64_t process_start{}, instance{}, device{}, queue{};
 };
 
+// Evidência capturada: produtor autenticado pelas credenciais Unix do socket.
+// comm e declared_app vazios significam "não registrado".
+struct ProducerRecord {
+    std::uint32_t pid{};
+    std::uint64_t process_start{};
+    std::string comm;
+    std::string declared_app;
+};
+
+// Associação editável entre sessão e aplicação (steam:<appid> | native:<uuid>).
+struct SessionApplication {
+    std::string app_id;
+    std::string app_name;
+    std::string role;   // primary | secondary
+    std::string source; // launcher | manual
+    std::int64_t updated_unix{0};
+};
+
+// Estado da decisão de associação, em session_metadata["assoc.state"].
+// Ausente: associação automática ainda não avaliada.
+inline constexpr const char* kAssocKey = "assoc.state";
+inline constexpr const char* kAssocAuto = "auto";         // aplicada a partir do launcher
+inline constexpr const char* kAssocManual = "manual";     // escolhida pelo usuário
+inline constexpr const char* kAssocRejected = "rejected"; // automática removida pelo usuário
+inline constexpr const char* kAssocNone = "none";         // mantida sem associação
+
+struct FrameQueueRef {
+    std::int64_t id{0}; // frame_queues.id, estável enquanto a sessão existir
+    std::uint32_t pid{};
+    std::uint64_t process_start{}, instance{}, device{}, queue{};
+};
+
+struct LibraryEntry {
+    SessionSummary summary;
+    std::vector<SessionApplication> applications;
+    std::vector<ProducerRecord> producers;
+    std::vector<FrameQueueRef> queues;
+    std::vector<std::pair<std::string, std::string>> metadata;
+    std::string environment_json;
+
+    [[nodiscard]] std::string meta(std::string_view key) const {
+        for (const auto& [k, v] : metadata) {
+            if (k == key) return v;
+        }
+        return {};
+    }
+};
+
+struct SummaryKey {
+    std::string session_id;
+    std::int64_t queue_id{0};     // 0: resumo sem stream (só telemetria)
+    std::uint64_t swapchain{0};   // 0: todos os alvos da fila
+    std::int64_t t0_ns{0};
+    std::int64_t t1_ns{0};        // 0,0: sessão inteira
+    std::string method;
+};
+
+struct SummaryRecord {
+    SummaryKey key;
+    std::int64_t source_last_id{0}; // maior frame_calls.id considerado
+    std::int64_t source_frames{0};
+    std::string status;
+    std::string payload;
+    std::int64_t computed_unix{0};
+};
+
+inline constexpr int kSummaryCachePerQueue = 8;
+
 struct PersistSnapshot {
     std::int64_t rel_ns{0};
     std::int64_t wall_unix{0};
@@ -191,6 +260,7 @@ struct PersistSnapshot {
     perflens::core::CollectionStats stats;
     std::int64_t enqueued_ns{0};
     std::vector<FrameObservation> frames;
+    std::vector<ProducerRecord> producers;
     bool frame_only{};
 };
 

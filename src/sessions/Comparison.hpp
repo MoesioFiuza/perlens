@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Database.hpp"
+#include "FrameCompare.hpp"
 #include "Types.hpp"
 
 #include <string>

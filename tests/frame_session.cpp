@@ -45,7 +45,10 @@ int exercise() {
     const auto paths = sessions::demo_paths();
     {
         frames::Capture capture(recorder);
-        if (!capture.start(error)) return 4;
+        if (!capture.start(error)) {
+            std::cerr << "start: " << error << '\n';
+            return 4;
+        }
         const auto fd = frames::connect_producer(capture.socket_path().c_str());
         if (fd < 0) return 5;
         frames::Present p{};

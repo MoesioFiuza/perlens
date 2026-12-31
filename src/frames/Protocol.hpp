@@ -13,6 +13,7 @@ inline constexpr std::size_t max_targets = 8;
 inline constexpr std::uint32_t truncated = 1;
 inline constexpr std::uint32_t individual_results = 2;
 inline constexpr std::uint32_t timings_sampled = 4;
+inline constexpr std::uint32_t reconnect = 8;
 
 struct Target {
     std::uint64_t swapchain{};

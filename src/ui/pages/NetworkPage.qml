@@ -109,7 +109,7 @@ PageScaffold {
                     Text {
                         text: (modelData.rxErrorsPerS >= 0 || modelData.txErrorsPerS >= 0)
                               ? ((modelData.rxErrorsPerS > 0 ? modelData.rxErrorsPerS : 0)
-                                 + (modelData.txErrorsPerS > 0 ? modelData.txErrorsPerS : 0)).toFixed(2)
+                                 + (modelData.txErrorsPerS > 0 ? modelData.txErrorsPerS : 0)).toLocaleString(Qt.locale(), "f", 2)
                               : "—"
                         color: Theme.textSecondary
                         font.family: Theme.fontMono

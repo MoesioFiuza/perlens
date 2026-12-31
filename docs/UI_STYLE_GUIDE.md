@@ -32,7 +32,7 @@ Estados de sessão: Live, Demo, Reprodução. Não misturar Demo e Live.
 
 ## Números e unidades
 
-Localidade pt_BR. Espaço entre número e unidade.
+Localidade ativa. Exemplos em pt-BR, com espaço entre número e unidade.
 
 | Grandeza     | Exemplo   | Precisão visual      |
 |--------------|-----------|----------------------|
@@ -45,6 +45,47 @@ Localidade pt_BR. Espaço entre número e unidade.
 | Percentual   | 12,4 %    | 1 decimal            |
 
 A formatação não altera o valor armazenado.
+
+Use a localidade ativa (pt-BR na interface em português); contagens sem casas
+decimais, razões de cobertura em percentual e FPS, não `1/s`, para taxas de
+quadros. Use `—` para medida ausente e zero apenas para uma medida disponível.
+Datas e durações devem seguir o mesmo padrão entre vistas.
+
+## Hierarquia editorial obrigatória
+
+1. **Estado operacional:** uma a três palavras, sempre que possível. Ex.:
+   “Ao vivo”, “Gravando”, “Atualização pendente”, “Inconclusivo”.
+2. **Contexto:** uma frase curta quando ajudar a decidir ou agir. Ex.:
+   “Selecione duas sessões.”
+3. **Detalhe técnico:** sob demanda ou na área de análise. Inclui schema,
+   método estatístico, cobertura, limitações, motivo de indisponibilidade
+   e identidade do stream. Não ocupa o cabeçalho operacional.
+4. **Diagnóstico interno:** logs, documentação técnica e ferramentas de
+   desenvolvimento. Sem caminhos internos, erros SQLite brutos, nomes de
+   classes ou detalhes de protocolo na operação normal.
+
+Use nomes de métricas consistentes: FPS médio, 1% Low, 0,1% Low,
+Frametime P99, Hotspot da GPU, Potência da GPU, Utilização da CPU,
+Pressão de memória, Eventos/min e Cobertura. Mude apenas a apresentação:
+identificadores de Lua, exportações e mecanismos internos não mudam.
+
+Remova subtítulos repetidos, textos promocionais e explicações defensivas.
+Não preencha espaço vazio por obrigação. Use a cor de advertência para uma
+restrição esperada e destaque falhas reais separadamente. Ao simplificar,
+preserve origem, cobertura, incerteza, dados detectados/declarados,
+resultados exatos/parciais e a diferença entre correlação e causalidade.
+
+### Verificação antes da entrega
+
+- Leia a tela na ordem de uso: estado, ação e resultado devem vir primeiro.
+- Confira textos redundantes, acessibilidade, nomes, unidades e precisão.
+- Verifique ausência de dados, espera, restrição e falha, além do caso normal.
+- Confira temas claro e escuro, tamanho mínimo e escalas suportadas, sem
+  reduzir fontes para encaixar textos.
+- Preserve o Kaleidoscope, recortes angulares, superfícies opacas,
+  Barlow Condensed, IBM Plex Mono e o vermelho do PerfLens.
+- Compilar não é homologar. Registre o ambiente das verificações e as
+  limitações da homologação visual.
 
 ## Vazios
 

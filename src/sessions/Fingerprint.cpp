@@ -40,6 +40,16 @@ std::string read_trim(const char* path) {
     return s;
 }
 
+// Governor e EPP são métricas textuais: o valor numérico é um marcador e o
+// texto vem no campo de motivo. Sem texto, fica desconhecido.
+std::string label_text(const core::TelemetrySnapshot& snap, const char* id) {
+    const auto* s = core::find_sample(snap, id);
+    if (s == nullptr || !s->ingestible()) {
+        return {};
+    }
+    return s->unavailable_reason;
+}
+
 } // namespace
 
 std::string hardware_summary(const core::TelemetrySnapshot& snapshot) {
@@ -73,8 +83,9 @@ std::string build_fingerprint(const core::TelemetrySnapshot& snapshot,
     f.emplace_back("graphical_session", identity.session);
     f.emplace_back("perflens", core::kAppVersion);
     f.emplace_back("qt", std::string(qt_version));
-    f.emplace_back("governor", metric_text(snapshot, "cpu.governor"));
-    f.emplace_back("epp", metric_text(snapshot, "cpu.epp"));
+    f.emplace_back("capture.protocol", "1");
+    f.emplace_back("governor", label_text(snapshot, "cpu.governor"));
+    f.emplace_back("epp", label_text(snapshot, "cpu.epp"));
     f.emplace_back("freq_min", metric_text(snapshot, "cpu.frequency.limit_min"));
     f.emplace_back("freq_max", metric_text(snapshot, "cpu.frequency.limit_max"));
     f.emplace_back("gpu_power_limit", metric_text(snapshot, "gpu.power.limit"));
