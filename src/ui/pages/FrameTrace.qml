@@ -465,7 +465,7 @@ FocusScope {
                 visible: root.extra
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
-                text: qsTr("Média %1  ·  mediana %2  ·  mín %3  ·  máx %4  ·  P95 %5  ·  P99,9 %6  ·  0,1% Low %7  ·  desvio %8  ·  MAD %9  ·  %10 intervalos")
+                text: qsTr("Média %1 ms  ·  mediana %2 ms  ·  mín %3 ms  ·  máx %4 ms  ·  P95 %5 ms  ·  P99,9 %6 ms  ·  0,1% Low %7 FPS  ·  desvio %8 ms  ·  MAD %9 ms  ·  %10 intervalos")
                     .arg(root.value(stats.mean, 2)).arg(root.value(stats.median, 2)).arg(root.value(stats.min, 2))
                     .arg(root.value(stats.max, 2)).arg(root.value(stats.p95, 2)).arg(root.value(stats.p999, 2))
                     .arg(root.value(stats.low01, 2)).arg(root.value(stats.deviation, 2)).arg(root.value(stats.mad, 2))
@@ -713,12 +713,6 @@ FocusScope {
                     }
                 }
                 Mono {
-                    visible: investigation.preliminary === true
-                    Layout.fillWidth: true
-                    wrapMode: Text.Wrap
-                    text: qsTr("Contexto posterior incompleto")
-                }
-                Mono {
                     Layout.fillWidth: true
                     wrapMode: Text.Wrap
                     text: qsTr("Antes mediana %1 ms  ·  evento %2  ·  depois %3%4")
@@ -833,7 +827,7 @@ FocusScope {
                     Mono {
                         wrapMode: Text.Wrap
                         Layout.fillWidth: true
-                        text: qsTr("Mediana %1 ms  ·  P95 %2  ·  P99,9 %3  ·  0,1% Low %4")
+                        text: qsTr("Mediana %1 ms  ·  P95 %2 ms  ·  P99,9 %3 ms  ·  0,1% Low %4 FPS")
                             .arg(root.value(stats.median, 2)).arg(root.value(stats.p95, 2))
                             .arg(root.value(stats.p999, 2)).arg(root.value(stats.low01, 2))
                     }
@@ -963,9 +957,6 @@ FocusScope {
                     + "\n" + qsTr("%1 recebidas · %2 persistidas · %3 rejeitadas · %4 excluídas")
                     .arg(Format.number(view.received, 0)).arg(Format.number(view.persisted, 0))
                     .arg(Format.number(view.invalid, 0)).arg(Format.number(view.excluded, 0))
-                    + "\n" + qsTr("%1 datagramas · %2 credenciais · %3 identidade · %4 protocolo")
-                    .arg(Format.number(view.datagrams, 0)).arg(Format.number(view.badCred, 0))
-                    .arg(Format.number(view.identityMismatch, 0)).arg(Format.number(view.protocolError, 0))
             }
             Mono {
                 visible: root.details && !!view.writer

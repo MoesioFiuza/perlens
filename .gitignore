@@ -18,7 +18,7 @@ compile_commands.json
 *.sqlite-wal
 *.sqlite-shm
 *.log
-core
+/core
 core.*
 docs/session-library.md
 docs/frame-correlation.md
@@ -37,3 +37,6 @@ docs/UI_STYLE_GUIDE.md
 docs/architecture/linux-collectors.md
 docs/architecture/telemetry-contracts.md
 docs/architecture/linux-collectors.md
+docs/frame-ingestion-analytics.md
+docs/frame-ingestion-analytics.md
+docs/native-frame-capture.md

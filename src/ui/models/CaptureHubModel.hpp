@@ -1,6 +1,7 @@
 #pragma once
 
 #include "apps/Applications.hpp"
+#include "apps/CaptureStatus.hpp"
 #include "SessionController.hpp"
 
 #include <QObject>
@@ -9,6 +10,7 @@
 #include <QVariantList>
 #include <QVariantMap>
 #include <future>
+#include <map>
 #include <mutex>
 #include <set>
 #include <vector>
@@ -27,6 +29,8 @@ class CaptureHubModel final : public QObject {
     Q_PROPERTY(QString launcherPath READ launcherPath NOTIFY receiverChanged)
     Q_PROPERTY(bool launcherStable READ launcherStable NOTIFY receiverChanged)
     Q_PROPERTY(QVariantMap heroic READ heroic NOTIFY heroicChanged)
+    Q_PROPERTY(QVariantMap capture READ capture NOTIFY liveChanged)
+    Q_PROPERTY(QVariantMap diagnosis READ diagnosis NOTIFY liveChanged)
 
 public:
     explicit CaptureHubModel(SessionController& sessions, QObject* parent = nullptr);
@@ -58,8 +62,13 @@ public:
     Q_INVOKABLE bool copyText(const QString& text);
     Q_INVOKABLE bool addNative(const QString& name, const QString& path, const QString& notes);
     Q_INVOKABLE bool installHeroic();
+    Q_INVOKABLE bool repairHeroic();
     Q_INVOKABLE bool removeHeroic();
+    Q_INVOKABLE void selectStream(const QString& key);
+    Q_INVOKABLE bool startCaptureRecording();
     QVariantMap heroic() const { return heroic_; }
+    QVariantMap capture() const { return capture_; }
+    QVariantMap diagnosis() const { return diagnosis_; }
 
 signals:
     void applicationsChanged();
@@ -70,6 +79,7 @@ signals:
     void receiverChanged();
     void copiedChanged();
     void heroicChanged();
+    void liveChanged();
 
 private:
     void apply(std::vector<perflens::apps::Application> apps);
@@ -79,7 +89,9 @@ private:
     void describeSelected();
     void applyHeroic(const perflens::apps::HeroicIntegration& state);
     void refreshLive();
+    void publishLive();
     QVariantMap toVariant(const perflens::apps::Application& a) const;
+    perflens::apps::CaptureEvidence evidence(const perflens::apps::Application& a) const;
     SessionController& sessions_;
     std::vector<perflens::apps::Application> apps_;
     QVariantList visible_;
@@ -90,6 +102,10 @@ private:
     QString launcher_;
     QVariantMap heroic_;
     std::set<std::string> live_ids_;
+    std::map<std::string, QVariantMap> live_by_id_;
+    std::map<std::string, QString> stream_choice_;
+    QVariantMap capture_;
+    QVariantMap diagnosis_;
     QTimer live_;
     bool launcher_stable_{false};
     bool busy_{false};

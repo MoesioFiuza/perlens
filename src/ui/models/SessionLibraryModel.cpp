@@ -1049,6 +1049,7 @@ QVariantList SessionLibraryModel::comparisonCatalog() const {
                                    {"name", item.custom_name ? item.title : QString()},
                                    {"application", who},
                                    {"date", when},
+                                   {"stream", qs(item.entry.meta("summary.stream"))},
                                    {"choice", choice.join(QStringLiteral(" · "))}});
     }
     return catalog;

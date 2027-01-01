@@ -8,6 +8,8 @@ struct TraceStream {
     StreamKey key;
     std::string name;
     std::uint64_t first{}, last{}, count{}, covered{};
+    double fps{}, mean_ms{};
+    std::uint64_t missing{}, dropped{};
     bool inactive{}, ended{};
 };
 struct TraceData {

@@ -126,7 +126,8 @@ QVariantMap render(const TraceData& data, const StreamKey& key, Bounds span, dou
     for (auto it = data.events.rbegin(); it != data.events.rend(); ++it) {
         const auto& e = *it;
         if (e.start >= span.to || e.end < span.from) continue;
-        ++eventCount;
+        if (e.kind == FrameEvent::spike || e.kind == FrameEvent::slow_sequence || e.kind == FrameEvent::sustained)
+            ++eventCount;
         if (events.size() == 160) continue;
         events.push_back(QVariantMap{{"kind", int(e.kind)}, {"start", rel(e.start, origin)},
             {"duration", (e.end - e.start) / 1e6}, {"peak", e.peak_ms}, {"n", e.intervals},

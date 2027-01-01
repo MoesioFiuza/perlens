@@ -419,10 +419,8 @@ PerformanceSummary summarize_session(SessionStore& store, sqlite3* db, const Lib
         out.p99_ms = f.p99;
         out.p999_ms = f.p999;
         out.events_per_min = side.events_per_min;
-        if (entry.summary.duration_ns > 0) {
-            out.coverage = std::min(1.0, static_cast<double>(side.observed_ns)
-                                             / static_cast<double>(entry.summary.duration_ns));
-        }
+        if (side.temporal_coverage)
+            out.coverage = std::min(1.0, *side.temporal_coverage);
         if (!done) {
             out.status = "partial";
             out.reason = entry.summary.state == "interrupted" ? "Sessão interrompida: resumo do que foi gravado."

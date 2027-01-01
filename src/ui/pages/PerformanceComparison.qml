@@ -636,7 +636,7 @@ Rectangle {
                     Layout.fillWidth: true
                     wrapMode: Text.WordWrap
                     elide: Text.ElideNone
-                    text: qsTr("Diferenças contra a referência. Intervalos na meta contam frames; tempo na meta pondera a duração. Uma execução não demonstra causalidade.")
+                    text: qsTr("Diferenças contra a referência. Intervalos na meta: apresentações ≤ orçamento. Tempo na meta: duração desses intervalos. Uma execução não demonstra causalidade.")
                 }
             }
         }
@@ -1012,10 +1012,14 @@ Rectangle {
                 }
             }
             Caption {
+                visible: {
+                    const list = root.entries || []
+                    for (let i = 0; i < list.length; ++i)
+                        if (list[i].seriesReduced && root.chartId.indexOf("fps") === 0) return true
+                    return false
+                }
                 Layout.fillWidth: true
-                Layout.fillHeight: false
-                visible: charts.mode && charts.mode.time && root.normalized
-                text: qsTr("Tempo normalizado: o mesmo percentual não representa o mesmo momento do jogo.")
+                text: qsTr("FPS por janela: série reduzida.")
             }
             Caption {
                 Layout.fillWidth: true

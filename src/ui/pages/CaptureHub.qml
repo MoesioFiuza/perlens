@@ -3,6 +3,7 @@ import QtQuick.Controls
 import QtQuick.Dialogs
 import QtQuick.Layouts
 import PerfLens
+import "../Format.js" as Format
 
 // Geometria explícita em toda a página: o conteúdo nunca é ancorado ao
 // contentor interno de GeometricFrame, cuja altura deriva dos próprios filhos.
@@ -14,6 +15,8 @@ Item {
     readonly property bool hasApp: !!app.id
     readonly property bool narrow: width < 900
     property bool setupOpen: false
+    property bool diagOpen: false
+    property bool integrationOpen: false
     // Sessões gravadas da aplicação selecionada, pela mesma identidade persistente.
     readonly property int history: {
         sessionLibrary.sessionCount
@@ -422,14 +425,73 @@ Item {
                         }
                         Text {
                             visible: root.hasApp
-                            text: root.app.originKind === "epic" ? (root.app.capture || qsTr("Não configurado")) : (root.app.state || "")
-                            color: root.app.originKind === "epic" && root.app.capture === "Ao vivo" ? Theme.accent : Theme.text
+                            text: root.app.state || ""
+                            color: root.app.capturing ? Theme.accent : Theme.text
                             font.family: Theme.fontMono
                             font.pixelSize: 13
                             Layout.fillWidth: true
                         }
+                        Text {
+                            visible: root.hasApp && !!root.app.runtime
+                            text: root.app.runtime
+                            color: Theme.textSecondary
+                            font.family: Theme.fontMono
+                            font.pixelSize: Theme.meta
+                            Layout.fillWidth: true
+                        }
 
                         Rule { visible: root.hasApp; Layout.topMargin: Theme.space4 }
+
+                        Fact {
+                            show: root.hasApp && captureHub.capture.stream !== undefined
+                            label: qsTr("FPS")
+                            value: captureHub.capture.fps === undefined || captureHub.capture.fps === null
+                                   ? "—" : qsTr("%1 FPS").arg(Format.number(captureHub.capture.fps, 1))
+                        }
+                        Fact {
+                            show: root.hasApp && captureHub.capture.stream !== undefined
+                            label: qsTr("Frametime")
+                            value: captureHub.capture.frametime === undefined || captureHub.capture.frametime === null
+                                   ? "—" : qsTr("%1 ms").arg(Format.number(captureHub.capture.frametime, 2))
+                        }
+                        Fact {
+                            show: root.hasApp && captureHub.capture.stream !== undefined
+                            label: qsTr("Duração")
+                            value: captureHub.capture.duration === undefined || captureHub.capture.duration === null
+                                   ? "—" : Format.duration(captureHub.capture.duration)
+                        }
+                        Fact {
+                            show: root.hasApp && captureHub.capture.stream !== undefined
+                            label: qsTr("Perdas")
+                            value: captureHub.capture.losses === undefined ? "—" : Format.number(captureHub.capture.losses, 0)
+                        }
+                        ColumnLayout {
+                            visible: root.hasApp && captureHub.capture.ambiguous === true
+                            Layout.fillWidth: true
+                            spacing: Theme.space4
+                            Label { text: qsTr("Stream") }
+                            Repeater {
+                                model: captureHub.capture.streams || []
+                                GeometricButton {
+                                    required property var modelData
+                                    required property int index
+                                    text: modelData.label || qsTr("Stream %1").arg(index + 1)
+                                    compact: true
+                                    checked: index === captureHub.capture.streamIndex
+                                    Layout.fillWidth: true
+                                    onActivated: captureHub.selectStream(modelData.key)
+                                }
+                            }
+                        }
+                        Text {
+                            visible: !!session.lastError && root.hasApp
+                            text: session.lastError
+                            color: Theme.warning
+                            font.family: Theme.fontUi
+                            font.pixelSize: 13
+                            wrapMode: Text.Wrap
+                            Layout.fillWidth: true
+                        }
 
                         Fact {
                             show: root.app.originKind === "epic" && captureHub.heroic.supported
@@ -445,7 +507,7 @@ Item {
                             ToolTip.text: captureHub.heroic.detail || ""
                         }
                         RowLayout {
-                            visible: root.hasApp && root.app.originKind === "epic" && captureHub.heroic.supported
+                            visible: root.hasApp && root.integrationOpen && root.app.originKind === "epic" && captureHub.heroic.supported
                             enabled: !captureHub.busy
                             Layout.fillWidth: true
                             spacing: Theme.space8
@@ -461,6 +523,12 @@ Item {
                                 text: qsTr("Atualizar")
                                 compact: true
                                 onActivated: captureHub.installHeroic()
+                            }
+                            GeometricButton {
+                                visible: captureHub.heroic.present && !captureHub.heroic.current
+                                text: qsTr("Reparar")
+                                compact: true
+                                onActivated: captureHub.repairHeroic()
                             }
                             GeometricButton {
                                 visible: captureHub.heroic.present
@@ -532,7 +600,7 @@ Item {
                                 font.pixelSize: 13
                                 HoverHandler { id: receiverHover }
                                 ToolTip.visible: receiverHover.hovered && !!captureHub.receiver.error
-                                ToolTip.text: qsTr("O receptor não iniciou. Consulte o log.")
+                                ToolTip.text: captureHub.receiver.error || qsTr("O receptor não iniciou.")
                             }
                         }
 
@@ -541,10 +609,20 @@ Item {
                             Layout.fillWidth: true
                             spacing: Theme.space8
                             GeometricButton {
-                                text: qsTr("Inicialização")
+                                text: session.recorderState === "recording" ? qsTr("Gravando") : qsTr("Gravar")
                                 compact: true
-                                checked: root.setupOpen
-                                onActivated: root.setupOpen = !root.setupOpen
+                                enabled: !!captureHub.capture.stream && session.recorderState !== "recording"
+                                         && session.recorderState !== "paused"
+                                onActivated: captureHub.startCaptureRecording()
+                            }
+                            GeometricButton {
+                                text: qsTr("Frame Trace")
+                                compact: true
+                                onActivated: {
+                                    if (captureHub.capture.stream)
+                                        frameTrace.select(captureHub.capture.stream)
+                                    session.setOverlay("frames")
+                                }
                             }
                             GeometricButton {
                                 visible: root.history > 0
@@ -556,10 +634,30 @@ Item {
                                     session.setOverlay("library")
                                 }
                             }
+                            Item { Layout.fillWidth: true }
+                        }
+                        RowLayout {
+                            visible: root.hasApp
+                            Layout.fillWidth: true
+                            spacing: Theme.space8
                             GeometricButton {
-                                text: qsTr("Frame Trace")
+                                text: qsTr("Inicialização")
                                 compact: true
-                                onActivated: session.setOverlay("frames")
+                                checked: root.setupOpen
+                                onActivated: root.setupOpen = !root.setupOpen
+                            }
+                            GeometricButton {
+                                visible: root.app.originKind === "epic"
+                                text: qsTr("Integração")
+                                compact: true
+                                checked: root.integrationOpen
+                                onActivated: root.integrationOpen = !root.integrationOpen
+                            }
+                            GeometricButton {
+                                text: qsTr("Detalhes")
+                                compact: true
+                                checked: root.diagOpen
+                                onActivated: root.diagOpen = !root.diagOpen
                             }
                             Item { Layout.fillWidth: true }
                         }
@@ -568,8 +666,6 @@ Item {
                             visible: root.hasApp && root.setupOpen
                             Layout.fillWidth: true
                             spacing: Theme.space8
-
-                            Label { text: qsTr("Inicialização") }
 
                             Label {
                                 visible: root.app.originKind !== "epic"
@@ -689,7 +785,7 @@ Item {
 
                             Text {
                                 text: root.app.originKind === "epic"
-                                      ? qsTr("Ambiente e wrapper extra são campos separados. Wrapper extra: antes do já configurado.")
+                                      ? qsTr("Wrapper extra: antes do já configurado.")
                                       : root.app.originKind === "steam"
                                       ? qsTr("Steam › Propriedades › Opções de inicialização.")
                                       : qsTr("Terminal.")
@@ -709,6 +805,64 @@ Item {
                                 Layout.fillWidth: true
                             }
                         }
+
+                        ColumnLayout {
+                            visible: root.hasApp && root.diagOpen
+                            Layout.fillWidth: true
+                            spacing: Theme.space8
+                            Label { text: qsTr("Diagnóstico") }
+                            Fact {
+                                label: qsTr("Manifesto")
+                                value: captureHub.receiver.conventionalLayer ? qsTr("Encontrado") : qsTr("Ausente")
+                            }
+                            Fact {
+                                label: qsTr("Biblioteca")
+                                value: captureHub.receiver.conventionalLayer ? qsTr("Encontrada") : qsTr("Ausente")
+                            }
+                            Fact {
+                                label: qsTr("Componentes")
+                                value: captureHub.receiver.bundleCurrent ? qsTr("Coerentes")
+                                      : captureHub.receiver.bundleStale ? qsTr("Divergentes")
+                                      : captureHub.receiver.bundleDetail || "—"
+                            }
+                            Fact {
+                                label: qsTr("Receptor")
+                                value: captureHub.receiver.listening ? qsTr("Disponível") : qsTr("Indisponível")
+                            }
+                            Fact {
+                                show: captureHub.diagnosis.socketAccessible !== undefined
+                                label: qsTr("Socket")
+                                value: captureHub.diagnosis.socketAccessible ? qsTr("Acessível") : qsTr("Inacessível")
+                            }
+                            Fact {
+                                label: qsTr("Layer")
+                                value: captureHub.capture.stream ? qsTr("Present observado") : qsTr("Sem evidência")
+                            }
+                            Fact {
+                                label: qsTr("Identidade")
+                                value: root.app.identityConfirmed ? qsTr("Confirmada") : qsTr("Desconhecida")
+                            }
+                            Fact {
+                                show: captureHub.diagnosis.datagrams !== undefined
+                                label: qsTr("Datagramas")
+                                value: Format.number(captureHub.diagnosis.datagrams, 0)
+                            }
+                            Fact {
+                                show: captureHub.diagnosis.accepted !== undefined
+                                label: qsTr("Aceites")
+                                value: Format.number(captureHub.diagnosis.accepted, 0)
+                            }
+                            Fact {
+                                show: captureHub.diagnosis.rejected !== undefined
+                                label: qsTr("Rejeitados")
+                                value: Format.number(captureHub.diagnosis.rejected, 0)
+                            }
+                            Fact {
+                                show: captureHub.diagnosis.losses !== undefined
+                                label: qsTr("Perdas")
+                                value: Format.number(captureHub.diagnosis.losses, 0)
+                            }
+                        }
                     }
                 }
             }
@@ -722,6 +876,8 @@ Item {
         target: captureHub
         function onSelectedChanged() {
             root.setupOpen = false
+            root.diagOpen = false
+            root.integrationOpen = false
             root.syncOptions()
             scroll.contentY = Math.min(scroll.contentY, Math.max(0, scroll.contentHeight - scroll.height))
         }

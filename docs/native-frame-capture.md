@@ -62,9 +62,11 @@ latência de entrada ou tempo até a imagem aparecer. O intervalo de referência
 swapchain. Não existe contagem global de frames somando alvos.
 
 Uma chamada contém até oito alvos com swapchain, índice da imagem e resultado.
-Em chamadas com resultado agregado de sucesso/subótimo, `pResults` é usado
-se fornecido. Em erro agregado a análise é conservadora: não infere sucesso
-individual. Um resultado subótimo agregado com vários alvos e sem `pResults`
+`pResults`, quando a aplicação o fornece, descreve cada swapchain mesmo se o
+retorno agregado for erro. A layer copia `pResults[i]` sem o substituir pelo
+agregado e devolve `rc` inalterado ao jogo. Sem `pResults`, um único alvo herda
+o agregado; vários alvos só são conhecidos se o agregado for `VK_SUCCESS`.
+`VK_SUBOPTIMAL_KHR` agregado com vários alvos e sem `pResults` é ambíguo. Um resultado subótimo agregado com vários alvos e sem `pResults`
 também não permite inferir o estado de cada alvo. Recriar uma swapchain,
 inclusive com reutilização do handle, produz um ID lógico novo.
 

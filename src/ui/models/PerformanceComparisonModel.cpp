@@ -85,7 +85,9 @@ void PerformanceComparisonModel::open(const QStringList& ids, const QString& ref
         if (selection_.size() == 6) break;
         if (id == reference && std::ranges::none_of(selection_, [&](const Selection& s) { return s.id == id; }))
             reference_ = int(selection_.size());
-        selection_.push_back({id, stream, 0, 0});
+        auto chosen = stream;
+        if (chosen.isEmpty()) chosen = choice(id).value(QStringLiteral("stream")).toString();
+        selection_.push_back({id, chosen, 0, 0});
     }
     request();
 }
@@ -221,9 +223,12 @@ void PerformanceComparisonModel::request() {
                 auto& streams = known[key.id];
                 if (!streams) streams = std::make_shared<const Streams>(comparison_streams(db.get(), meta->second.id, error));
                 if (!error.empty()) break;
-                const auto* stream = streams->empty() ? nullptr : &streams->front();
+                const perflens::sessions::FrameStreamInfo* stream = nullptr;
                 std::uint64_t swapchain = 0;
-                if (!key.stream.isEmpty()) {
+                if (key.stream.isEmpty()) {
+                    if (streams->size() > 1) { error = "Escolha o stream"; break; }
+                    if (!streams->empty()) stream = &streams->front();
+                } else {
                     const auto id = key.stream.section(u'/', 0, 4).toStdString();
                     swapchain = key.stream.section(u'/', 5, 5).toULongLong();
                     auto match = std::ranges::find(*streams, id, &FrameStreamInfo::identity);
@@ -338,6 +343,9 @@ QVariantList PerformanceComparisonModel::entries() const {
                 return -1;
             }() : -1);
             row.insert("stream", qs(s.stream.identity));
+            row.insert("seriesReduced", s.series_reduced);
+            row.insert("fg", qs(s.declared.fg));
+            row.insert("fgMul", qs(s.declared.fg_mul));
             row.insert("rangeStartNs", qlonglong(s.range_begin_ns));
             row.insert("rangeEndNs", qlonglong(s.range_end_ns));
             row.insert("startedUnix", qlonglong(s.summary.started_unix));
@@ -451,8 +459,8 @@ QVariantList PerformanceComparisonModel::chart(const QString& kind, bool normali
     };
     auto invert = [](double ms) { return ms > 0 && std::isfinite(ms) ? 1000.0 / ms : QVariant(); };
     auto maybe = [&](std::optional<double> v) { return num(v); };
-    auto bucket_series = [&](const std::vector<double>& ts, const std::vector<double>& vs, QVariantList& points,
-                            double wall_s) {
+    auto bucket_series = [&](const std::vector<double>& ts, const std::vector<double>& vs,
+                            const std::vector<double>& counts, QVariantList& points, double wall_s) {
         if (ts.empty() || ts.size() != vs.size()) return;
         double lo = window_lo, hi = window_hi;
         if (!(hi > lo)) {
@@ -461,7 +469,8 @@ QVariantList PerformanceComparisonModel::chart(const QString& kind, bool normali
             if (!(hi > lo)) hi = lo + 1;
         }
         const int bins = std::clamp(width > 0 ? width : 320, 48, 1600);
-        const double bin_s = wall_s > 0 ? wall_s / bins : (hi - lo) / std::max(1, bins);
+        const double span = hi - lo;
+        const double bin_s = span > 0 ? span / bins : (wall_s > 0 ? wall_s / bins : 0);
         std::size_t in_view = 0;
         for (std::size_t k = 0; k < ts.size(); ++k)
             if (ts[k] >= lo && ts[k] <= hi && std::isfinite(vs[k])) ++in_view;
@@ -479,19 +488,21 @@ QVariantList PerformanceComparisonModel::chart(const QString& kind, bool normali
         struct Bin {
             std::vector<double> v;
             double t_last{};
+            double n{};
             VisualBucket<double> peaks;
         };
         std::vector<Bin> bins_v;
         bins_v.resize(static_cast<std::size_t>(bins));
         for (std::size_t k = 0; k < ts.size(); ++k) {
             if (!std::isfinite(ts[k]) || ts[k] < lo || ts[k] > hi) continue;
-            auto i = std::min(bins - 1, int((ts[k] - lo) / (hi - lo) * bins));
+            auto i = std::min(bins - 1, int((ts[k] - lo) / span * bins));
             if (i < 0) i = 0;
             auto& b = bins_v[std::size_t(i)];
             b.peaks.add(ts[k], vs[k]);
             if (!std::isfinite(vs[k])) continue;
             b.v.push_back(vs[k]);
             b.t_last = ts[k];
+            b.n += k < counts.size() && counts[k] > 0 ? counts[k] : 1.0;
         }
         bool connected = false;
         for (auto& b : bins_v) {
@@ -513,7 +524,7 @@ QVariantList PerformanceComparisonModel::chart(const QString& kind, bool normali
             const auto p10 = b.v[(b.v.size() * 10) / 100];
             const auto p90 = b.v[std::min(b.v.size() - 1, (b.v.size() * 90) / 100)];
             if (fps) {
-                const auto rate = bin_s > 0 ? b.v.size() / bin_s : QVariant();
+                const auto rate = bin_s > 0 ? b.n / bin_s : QVariant();
                 push(points, b.t_last, rate);
             } else {
                 const auto vmin = *std::min_element(b.v.begin(), b.v.end());
@@ -544,21 +555,31 @@ QVariantList PerformanceComparisonModel::chart(const QString& kind, bool normali
             } else if (kind == "events" && s.observed_ns) push(points, 0, s.events_per_min);
             else if (kind == "efficiency" && s.gpu_power.presents_per_j && s.gpu_power.matched_ns > 0) {
                 push(points, s.gpu_power.matched_presentations * 1e9 / s.gpu_power.matched_ns, *s.gpu_power.presents_per_j);
-            } else if ((kind == "frametime.ms" || fps) && !s.series_t_s.empty()) {
+            }             else if ((kind == "frametime.ms" || fps) && (!s.series_t_s.empty() || !s.fps_t_s.empty())) {
+                const bool rate = fps && !s.fps_t_s.empty();
+                const auto& src_t = rate ? s.fps_t_s : s.series_t_s;
+                const auto src_v = rate ? std::vector<double>(s.fps_t_s.size(), 1.0) : s.series_ft_ms;
+                const auto& src_n = rate ? s.fps_n : s.series_n;
                 if (normalized) {
                     std::vector<double> scaled;
-                    scaled.reserve(s.series_t_s.size());
+                    scaled.reserve(src_t.size());
                     const auto origin = s.range_begin_ns / 1e9;
                     const auto span = (s.range_end_ns - s.range_begin_ns) / 1e9;
-                    for (auto t : s.series_t_s) scaled.push_back(span > 0 ? 100.0 * (t - origin) / span : 0);
+                    for (auto t : src_t) scaled.push_back(span > 0 ? 100.0 * (t - origin) / span : 0);
                     const auto saved_lo = window_lo, saved_hi = window_hi;
                     if (!(window_hi > window_lo)) { window_lo = 0; window_hi = 100; }
                     const auto wall = (s.range_end_ns - s.range_begin_ns) / 1e9;
-                    bucket_series(scaled, s.series_ft_ms, points, wall);
+                    bucket_series(scaled, src_v, src_n, points, wall);
                     window_lo = saved_lo; window_hi = saved_hi;
-                } else bucket_series(s.series_t_s, s.series_ft_ms, points,
-                                     window_hi > window_lo ? window_hi - window_lo
-                                                           : (s.range_end_ns - s.range_begin_ns) / 1e9);
+                } else {
+                    std::vector<double> shifted;
+                    shifted.reserve(src_t.size());
+                    const auto origin = s.range_begin_ns / 1e9;
+                    for (auto t : src_t) shifted.push_back(t - origin);
+                    bucket_series(shifted, src_v, src_n, points,
+                                  window_hi > window_lo ? window_hi - window_lo
+                                                        : (s.range_end_ns - s.range_begin_ns) / 1e9);
+                }
             } else if (auto it = s.plots.find(plot_id.toStdString()); it != s.plots.end()) {
                 const auto span = s.range_end_ns - s.range_begin_ns;
                 if (!(normalized && s.relative_to_stream && plot_id != "frametime.ms"))
@@ -588,9 +609,24 @@ bool PerformanceComparisonModel::exportTo(const QUrl& file, bool csv) {
         v = clean(row);
     }
     const auto table = metrics(), env = environment();
-    const QVariantList limitations{QStringLiteral("Observacional; não estabelece causalidade ou significância."),
+    QVariantList limitations{QStringLiteral("Observacional; não estabelece causalidade ou significância."),
         QStringLiteral("Cobertura e exatidão são independentes; consulte a qualidade de cada entrada."),
-        QStringLiteral("Potência da GPU e do pacote CPU não são somadas; eficiência usa apenas intervalos comuns válidos.")};
+        QStringLiteral("Potência da GPU e do pacote CPU não são somadas; eficiência usa apenas intervalos comuns válidos."),
+        QStringLiteral("Cada observação é um Present. A captura não distingue frames gerados dos renderizados.")};
+    auto fg_on = [](QString v) {
+        v = v.trimmed().toLower();
+        return !v.isEmpty() && v != "off" && v != "0" && v != "no" && v != "false" && v != "desligado";
+    };
+    bool fg = false, mixed = false;
+    QString previous;
+    for (const auto& v : sessions) {
+        const auto value = v.toMap().value(QStringLiteral("fg")).toString();
+        if (fg_on(value)) fg = true;
+        if (!previous.isEmpty() && value != previous) mixed = true;
+        if (!value.isEmpty()) previous = value;
+    }
+    if (fg || mixed)
+        limitations.append(QStringLiteral("Com Frame Generation declarado, a origem das apresentações é indeterminada. Não dividir o FPS pelo multiplicador."));
     QVariantMap payload{{"methodology",kFrameCompareMethod},{"reference",label(reference_)},{"targetFps",target_},
                         {"sessions",sessions},{"metrics",table},{"environment",env},{"limitations",limitations}};
     QByteArray bytes;

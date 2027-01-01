@@ -118,7 +118,10 @@ public:
                 continue;
             }
             const StreamKey sk{key, target.swapchain};
-            if (!series.contains(sk) && series.size() == max_series) { ++projections_excluded; continue; }
+            if (!series.contains(sk) && series.size() == max_series) {
+                reclaim_idle();
+                if (series.size() == max_series) { ++projections_excluded; continue; }
+            }
             auto [entry, inserted] = series.try_emplace(sk);
             auto& s = entry->second;
             if (inserted) s.detector = EventDetector(threshold_);
@@ -136,7 +139,7 @@ public:
                 s.first = p.enter_ns;
                 add(sk, {FrameEvent::stream_start, p.enter_ns, p.enter_ns});
             } else if (!missing && !temporal_gap && s.previous_valid && valid && s.epoch == epoch && s.capture_epoch == capture_epoch
-                       && p.sequence == s.seq + 1 && p.enter_ns > s.last && p.enter_ns - s.last <= idle_ns) {
+                       && p.enter_ns > s.last && p.enter_ns - s.last <= idle_ns) {
                 const auto ns = p.enter_ns - s.last;
                 point.interval = ns;
                 if (select_target) selected_interval = ns;
@@ -195,6 +198,19 @@ public:
 
     void reclaim_ended() {
         std::erase_if(series, [](const auto& item) { return item.second.ended; });
+        events_discarded += std::erase_if(events, [&](const Event& e) { return !series.contains(e.stream); });
+    }
+
+    void reclaim_idle() {
+        reclaim_ended();
+        if (series.size() < max_series) return;
+        auto oldest = series.end();
+        for (auto it = series.begin(); it != series.end(); ++it) {
+            if (!it->second.inactive) continue;
+            if (oldest == series.end() || it->second.last < oldest->second.last) oldest = it;
+        }
+        if (oldest == series.end()) return;
+        series.erase(oldest);
         events_discarded += std::erase_if(events, [&](const Event& e) { return !series.contains(e.stream); });
     }
 

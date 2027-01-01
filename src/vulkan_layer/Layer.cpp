@@ -88,7 +88,7 @@ class Producer {
     // Only the worker opens, replaces and closes sockets. Zero stops admission.
     std::atomic<std::uint64_t> generation{};
     std::atomic<unsigned> users{};
-    std::uint64_t serial{}, process_ticks{};
+    std::uint64_t serial{}, process_ticks{}, bound_ino{};
     int fd{-1};
 
     void retire() noexcept {
@@ -96,13 +96,30 @@ class Producer {
         while (users.load() != 0) std::this_thread::yield();
         if (fd >= 0) ::close(fd);
         fd = -1;
+        bound_ino = 0;
     }
 
     void connect_once() noexcept {
         if (!process_ticks) process_ticks = process_start(owner);
         if (!process_ticks) return;
-        fd = connect_producer(env_or_default_socket());
-        if (fd >= 0) generation.store(++serial);
+        const char* path = env_or_default_socket();
+        fd = connect_producer(path);
+        if (fd < 0) return;
+        struct stat st{};
+        if (!path || ::lstat(path, &st) || !S_ISSOCK(st.st_mode)) {
+            ::close(fd);
+            fd = -1;
+            return;
+        }
+        bound_ino = static_cast<std::uint64_t>(st.st_ino);
+        generation.store(++serial);
+    }
+
+    bool path_matches_bound() const noexcept {
+        const char* path = env_or_default_socket();
+        struct stat st{};
+        return path && bound_ino && ::lstat(path, &st) == 0 && S_ISSOCK(st.st_mode)
+            && static_cast<std::uint64_t>(st.st_ino) == bound_ino;
     }
 
     void run(std::stop_token stop) noexcept {
@@ -116,7 +133,8 @@ class Producer {
             while (!stop.stop_requested()) {
                 timer.wait_for(lock, stop, std::chrono::seconds(1), [] { return false; });
                 if (stop.stop_requested()) break;
-                if (generation.load() != 0) continue;
+                // Caminho estável; o descritor ligado guarda o inode antigo após unlink+bind.
+                if (generation.load() != 0 && path_matches_bound()) continue;
                 retire();
                 connect_once();
             }
@@ -275,6 +293,10 @@ ENTRY void CALL destroy_device(VkDevice device, const VkAllocationCallbacks* a) 
 
 void remember_queue(VkDevice d, VkQueue q) noexcept {
     if (!q) return;
+    {
+        Registry::Read view(registry);
+        if (std::ranges::any_of(view->queues, [&](const auto& v) { return v->handle == q && v->device == d; })) return;
+    }
     try {
         registry.change([&](Dispatch& e) {
             if (std::ranges::any_of(e.queues, [&](const auto& v) { return v->handle == q && v->device == d; })) return;

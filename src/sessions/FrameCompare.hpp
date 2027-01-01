@@ -17,7 +17,7 @@
 
 namespace perflens::sessions {
 
-inline constexpr const char* kFrameCompareMethod = "performance-comparison/2";
+inline constexpr const char* kFrameCompareMethod = "performance-comparison/3";
 inline constexpr const char* kCaptureSemantics = "vkQueuePresentKHR downstream Present";
 
 struct DeclaredGraphics {
@@ -142,6 +142,9 @@ struct FrameSideStats {
     PowerAccount cpu_power;
     std::vector<double> series_ft_ms;
     std::vector<double> series_t_s;
+    std::vector<double> series_n;
+    std::vector<double> fps_t_s;
+    std::vector<double> fps_n;
     std::vector<double> series_power_w;
     std::vector<double> series_power_t_s;
     std::map<std::string, std::vector<ComparePoint>> plots;
@@ -157,6 +160,7 @@ struct FrameSideStats {
     std::string protocol_version{"1"};
     int swapchains{0};      // alvos distintos vistos na fila
     bool truncated{false};  // estatísticas sobre um subconjunto retido
+    bool series_reduced{false};
     bool cancelled{false};
 };
 

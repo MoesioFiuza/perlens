@@ -16,7 +16,7 @@ namespace perflens::sessions {
 
 // Versão analítica. Mudar o cálculo obriga a mudar esta cadeia: o cache antigo
 // deixa de ser encontrado.
-inline constexpr const char* kSummaryMethod = "present-intervals/2";
+inline constexpr const char* kSummaryMethod = "present-intervals/3";
 
 enum class GroupKind { Application, Multiple, System, Unassociated };
 

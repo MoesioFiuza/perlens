@@ -78,7 +78,13 @@ void timing(const char* label, const Distribution& d) {
                               << ' ' << label << "_p99_us=" << percentile(v, 99) / 1000.;
 }
 
-struct Producer { std::string application; std::string app_id; bool ended{}; unsigned resolve_tries{1}; };
+struct Producer {
+    std::string application;
+    std::string app_id;
+    bool ended{};
+    unsigned resolve_tries{1};
+    unsigned packets{};
+};
 struct Queue {
     std::uint64_t seq{}, last_ns{}, missing{}, duplicate{}, late{}, dropped{}, epoch{};
     std::deque<sessions::FrameObservation> recent;
@@ -214,9 +220,16 @@ struct Receiver {
             return;
         }
         const auto host_start = process_start(cred.pid);
-        if (!host_start || host_start != p.process_start) {
+        if (host_start && host_start != p.process_start) {
             reject_identity();
             return;
+        }
+        if (!host_start) {
+            const auto known = producers.find({unsigned(cred.pid), p.process_start});
+            if (known == producers.end() || known->second.ended) {
+                reject_identity();
+                return;
+            }
         }
         const auto ns = nspid_relation(cred.pid, p.pid);
         if (ns == NspidView::Mismatch) {
@@ -252,7 +265,7 @@ struct Receiver {
             auto claim = resolve_app_claim(cred.pid);
             producer = producers.emplace(process, Producer{comm, std::move(claim)}).first;
         } else if (producer->second.app_id.empty() && producer->second.resolve_tries < 16
-                   && (received % 128ull) == 0) {
+                   && ++producer->second.packets % 32u == 0) {
             ++producer->second.resolve_tries;
             if (auto claim = resolve_app_claim(cred.pid); !claim.empty())
                 producer->second.app_id = std::move(claim);
@@ -276,11 +289,12 @@ struct Receiver {
             else ++q.late;
             return;
         }
-        const bool missing = (p.flags & reconnect) || p.sequence - q.seq > 1;
+        const bool first = q.seq == 0;
+        const bool missing = (p.flags & reconnect) || (!first && p.sequence - q.seq > 1);
         const bool timing_valid = p.enter_ns > q.last_ns;
         if (missing || !timing_valid || (q.last_ns && p.enter_ns - q.last_ns > Registry::idle_ns)
             || (p.flags & truncated)) ++q.epoch;
-        q.missing += p.sequence - q.seq - 1;
+        if (!first && p.sequence > q.seq) q.missing += p.sequence - q.seq - 1;
         q.seq = p.sequence;
         q.last_ns = std::max(q.last_ns, p.enter_ns);
         q.dropped = std::max(q.dropped, p.dropped);
@@ -803,7 +817,9 @@ perflens::frames::TraceData perflens::frames::Capture::trace(const std::optional
         }
         const auto& p = producer->second;
         data.streams.push_back({key, p.app_id.empty() ? p.application : p.app_id + " · " + p.application,
-            s.first, s.last, s.count, s.covered, s.inactive, s.ended});
+            s.first, s.last, s.count, s.covered,
+            s.session.n && s.session.mean > 0 ? 1000.0 / s.session.mean : 0.0, s.session.mean,
+            queue->second.missing, queue->second.dropped, s.inactive, s.ended});
         if (!selection || key != *selection) continue;
         data.series = s;
         data.origin = s.first;

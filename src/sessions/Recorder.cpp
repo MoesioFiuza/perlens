@@ -685,7 +685,10 @@ void Recorder::writer_loop(std::stop_token stop) {
             } else if (c.kind == Control::Stop) {
                 stopping = true;
                 interrupt = std::move(c.reason);
-                if (stats_.frames_dropped && interrupt.empty()) interrupt = "perda na persistência de frames";
+                if (stats_.frames_dropped) {
+                    if (interrupt.empty()) interrupt = "perda na persistência de frames";
+                    else interrupt += "; perda na persistência de frames";
+                }
                 frozen_elapsed_ns_ = recording_elapsed_ns_unlocked();
                 state_ = RecorderState::Finalizing;
             } else if (c.kind == Control::Marker) {

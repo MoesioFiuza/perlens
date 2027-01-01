@@ -1,6 +1,7 @@
 #include "CaptureHubModel.hpp"
 
 #include "apps/AppId.hpp"
+#include "apps/CaptureStatus.hpp"
 #include "core/Version.hpp"
 
 #include <QClipboard>
@@ -103,10 +104,18 @@ QVariantMap CaptureHubModel::receiver() const {
     const auto home = QDir::homePath();
     const auto lib64 = home + QStringLiteral("/.local/lib64/perflens/native-capture/libperflens_frame_layer.so");
     const auto lib = home + QStringLiteral("/.local/lib/perflens/native-capture/libperflens_frame_layer.so");
-    m.insert(QStringLiteral("conventionalLayer"),
-             QFileInfo::exists(lib64) ? lib64 : (QFileInfo::exists(lib) ? lib : QString()));
+    const auto layer = QFileInfo::exists(lib64) ? lib64 : (QFileInfo::exists(lib) ? lib : QString());
+    m.insert(QStringLiteral("conventionalLayer"), layer);
     m.insert(QStringLiteral("conventionalLib64"), QFileInfo::exists(lib64));
     m.insert(QStringLiteral("conventionalLib"), QFileInfo::exists(lib));
+    const auto [src_run, src_layer] = heroicSource();
+    const auto installed_run = launcher_stable_ ? launcher_.toStdString() : std::string{};
+    const auto installed_layer = layer.isEmpty() ? std::string{} : QFileInfo(layer).absolutePath().toStdString();
+    const auto bundle = perflens::apps::inspect_capture_bundle(installed_run, installed_layer, src_run, src_layer);
+    m.insert(QStringLiteral("bundlePresent"), bundle.present);
+    m.insert(QStringLiteral("bundleCurrent"), bundle.current);
+    m.insert(QStringLiteral("bundleStale"), bundle.update_available);
+    m.insert(QStringLiteral("bundleDetail"), QString::fromStdString(bundle.detail));
     return m;
 }
 
@@ -223,36 +232,42 @@ QVariantMap CaptureHubModel::toVariant(const perflens::apps::Application& a) con
                            : QFileInfo(wrap).fileName();
     }
     m.insert(QStringLiteral("wrapperLabel"), wrapperLabel);
-    const bool configured = a.gamemode || !a.launch_options.empty();
-    QString state = configured ? QStringLiteral("Configurada")
-                    : native   ? QStringLiteral("Manual")
-                               : QStringLiteral("Detectada");
-    QString capture;
-    if (epic) {
-#ifdef PERFLENS_NATIVE_CAPTURE_ENABLED
-        const bool listening = sessions_.frameCapture() != nullptr;
-#else
-        const bool listening = false;
-#endif
-        const bool live = live_ids_.contains(a.id);
-        const bool ready = heroic_.value(QStringLiteral("current")).toBool();
-        const bool present = heroic_.value(QStringLiteral("present")).toBool();
-        if (!listening) {
-            capture = QStringLiteral("Indisponível");
-        } else if (live) {
-            capture = QStringLiteral("Ao vivo");
-        } else if (ready) {
-            capture = QStringLiteral("Aguardando");
-        } else if (present) {
-            capture = QStringLiteral("Componentes");
-        } else {
-            capture = QStringLiteral("Não configurado");
-        }
-        state = capture;
-    }
-    m.insert(QStringLiteral("state"), state);
-    m.insert(QStringLiteral("capture"), capture);
+    const auto ev = evidence(a);
+    m.insert(QStringLiteral("state"), QString::fromUtf8(perflens::apps::capture_status_label(ev)));
+    m.insert(QStringLiteral("capture"), QString::fromUtf8(perflens::apps::capture_status_label(ev)));
+    m.insert(QStringLiteral("capturing"), ev.layer_evidenced);
+    m.insert(QStringLiteral("recording"), ev.recording);
+    m.insert(QStringLiteral("identityConfirmed"), ev.identity_confirmed);
     return m;
+}
+
+perflens::apps::CaptureEvidence CaptureHubModel::evidence(const perflens::apps::Application& a) const {
+    perflens::apps::CaptureEvidence e;
+    e.discovered = true;
+    const bool epic = a.origin == perflens::apps::Origin::Epic;
+    const bool native = a.origin == perflens::apps::Origin::Native;
+#ifdef PERFLENS_NATIVE_CAPTURE_ENABLED
+    e.receiver_available = sessions_.frameCapture() != nullptr;
+#else
+    e.receiver_available = false;
+#endif
+    e.recording = sessions_.recorderState() == QLatin1String("recording");
+    e.layer_evidenced = live_ids_.contains(a.id);
+    e.process_observed = e.layer_evidenced;
+    e.frames_accepted = e.layer_evidenced;
+    e.identity_confirmed = e.layer_evidenced;
+    e.requires_integration = epic;
+    if (epic) {
+        e.components_installed = heroic_.value(QStringLiteral("present")).toBool();
+        e.components_current = heroic_.value(QStringLiteral("current")).toBool();
+        e.update_available = heroic_.value(QStringLiteral("updateAvailable")).toBool();
+        e.integration_configured = e.components_current;
+    } else {
+        e.components_installed = launcher_stable_;
+        e.components_current = launcher_stable_;
+        e.integration_configured = a.launch_options.find("perflens-run") != std::string::npos;
+    }
+    return e;
 }
 
 void CaptureHubModel::select(const QString& id) {
@@ -261,6 +276,7 @@ void CaptureHubModel::select(const QString& id) {
         if (QString::fromStdString(a.id) == id) {
             selected_ = toVariant(a);
             describeSelected();
+            publishLive();
             break;
         }
     }
@@ -415,29 +431,93 @@ void CaptureHubModel::applyHeroic(const perflens::apps::HeroicIntegration& st) {
 
 void CaptureHubModel::refreshLive() {
     std::set<std::string> next;
+    std::map<std::string, QVariantMap> live;
 #ifdef PERFLENS_NATIVE_CAPTURE_ENABLED
     if (auto* cap = sessions_.frameCapture()) {
         const auto data = cap->trace(std::nullopt);
+        std::map<std::string, QVariantList> streams;
+        auto keyText = [](const perflens::frames::StreamKey& key) {
+            const auto& [process, instance, device, queue] = key.first;
+            return QString::number(process.first) + u'/' + QString::number(qulonglong(process.second)) + u'/'
+                + QString::number(qulonglong(instance)) + u'/' + QString::number(qulonglong(device)) + u'/'
+                + QString::number(qulonglong(queue)) + u'/' + QString::number(qulonglong(key.second));
+        };
+        QVariantMap diagnosis;
+        diagnosis.insert(QStringLiteral("datagrams"), qulonglong(data.datagrams));
+        diagnosis.insert(QStringLiteral("accepted"), qulonglong(data.received));
+        diagnosis.insert(QStringLiteral("rejected"), qulonglong(data.invalid));
+        diagnosis.insert(QStringLiteral("losses"), qulonglong(data.missing + data.dropped));
+        diagnosis.insert(QStringLiteral("socket"), QString::fromStdString(cap->socket_path()));
+        diagnosis.insert(QStringLiteral("socketAccessible"),
+                         QFileInfo::exists(QString::fromStdString(cap->socket_path())));
+        diagnosis_ = diagnosis;
         for (const auto& s : data.streams) {
-            if (s.count == 0 || s.inactive) {
-                continue;
-            }
+            if (s.count == 0 || s.inactive || s.ended) continue;
             const auto sep = s.name.find(" · ");
-            if (sep == std::string::npos) {
-                continue;
-            }
-            auto id = s.name.substr(0, sep);
-            if (perflens::apps::valid_app_id(id)) {
-                next.insert(std::move(id));
-            }
+            const auto id = sep == std::string::npos ? std::string{} : s.name.substr(0, sep);
+            if (!perflens::apps::valid_app_id(id)) continue;
+            next.insert(id);
+            const auto key = keyText(s.key);
+            streams[id].append(QVariantMap{
+                {QStringLiteral("key"), key},
+                {QStringLiteral("label"), QString::fromStdString(s.name.substr(sep + 3))},
+                {QStringLiteral("fps"), s.mean_ms > 0 ? QVariant(s.fps) : QVariant()},
+                {QStringLiteral("frametime"), s.mean_ms > 0 ? QVariant(s.mean_ms) : QVariant()},
+                {QStringLiteral("duration"), s.last > s.first ? QVariant((s.last - s.first) / 1e9) : QVariant()},
+                {QStringLiteral("losses"), qulonglong(s.missing + s.dropped)},
+                {QStringLiteral("count"), qulonglong(s.count)}});
         }
+        for (auto& [id, list] : streams) {
+            QVariantMap row{{QStringLiteral("streams"), list}};
+            auto chosen = stream_choice_.contains(id) ? stream_choice_[id] : QString();
+            int index = 0;
+            if (!chosen.isEmpty()) {
+                for (int i = 0; i < list.size(); ++i)
+                    if (list[i].toMap().value(QStringLiteral("key")).toString() == chosen) index = i;
+            }
+            const auto one = list.value(index).toMap();
+            row.insert(QStringLiteral("stream"), one.value(QStringLiteral("key")));
+            row.insert(QStringLiteral("streamIndex"), index);
+            row.insert(QStringLiteral("ambiguous"), list.size() > 1);
+            row.insert(QStringLiteral("fps"), one.value(QStringLiteral("fps")));
+            row.insert(QStringLiteral("frametime"), one.value(QStringLiteral("frametime")));
+            row.insert(QStringLiteral("duration"), one.value(QStringLiteral("duration")));
+            row.insert(QStringLiteral("losses"), one.value(QStringLiteral("losses")));
+            live[id] = std::move(row);
+        }
+    } else {
+        diagnosis_.clear();
     }
 #endif
-    if (next == live_ids_) {
-        return;
-    }
+    const bool ids_changed = next != live_ids_;
     live_ids_ = std::move(next);
-    filter();
+    live_by_id_ = std::move(live);
+    if (ids_changed) filter();
+    publishLive();
+}
+
+void CaptureHubModel::publishLive() {
+    const auto id = selected_.value(QStringLiteral("id")).toString().toStdString();
+    capture_ = live_by_id_.contains(id) ? live_by_id_[id] : QVariantMap{};
+    emit liveChanged();
+}
+
+void CaptureHubModel::selectStream(const QString& key) {
+    const auto id = selected_.value(QStringLiteral("id")).toString().toStdString();
+    if (id.empty()) return;
+    stream_choice_[id] = key;
+    publishLive();
+}
+
+bool CaptureHubModel::startCaptureRecording() {
+    const auto id = selected_.value(QStringLiteral("id")).toString();
+    const auto name = selected_.value(QStringLiteral("name")).toString();
+    if (id.isEmpty()) return false;
+    return sessions_.startRecording(name, {}, id, {});
+}
+
+bool CaptureHubModel::repairHeroic() {
+    return installHeroic();
 }
 
 bool CaptureHubModel::installHeroic() {

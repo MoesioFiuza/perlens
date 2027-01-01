@@ -624,6 +624,49 @@ HeroicIntegration inspect_heroic_integration(std::string_view /*expected_version
     return r;
 }
 
+ComponentIntegrity inspect_capture_bundle(std::string_view installed_wrapper,
+                                          std::string_view installed_layer_dir,
+                                          std::string_view source_wrapper,
+                                          std::string_view source_layer_dir) {
+    ComponentIntegrity r;
+    if (installed_wrapper.empty() || installed_layer_dir.empty()) {
+        r.detail = "Instalação ausente";
+        return r;
+    }
+    const Bundle installed(installed_wrapper, installed_layer_dir);
+    r.present = installed.complete();
+    if (source_wrapper.empty() || source_layer_dir.empty()) {
+        r.detail = r.present ? "Origem indisponível" : "Componentes locais indisponíveis";
+        return r;
+    }
+    const Bundle build(source_wrapper, source_layer_dir);
+    r.source_available = build.valid();
+    if (!r.source_available) {
+        r.detail = "Componentes locais indisponíveis";
+        return r;
+    }
+    if (!r.present) {
+        r.detail = "Instalação ausente ou incompleta";
+        return r;
+    }
+    const auto wrapper = installed.wrapper.same(build.wrapper);
+    const auto layer = installed.layer.same(build.layer);
+    const auto manifest = installed.manifest.same(build.manifest);
+    if (!wrapper || !layer || !manifest) {
+        r.detail = "Não foi possível comparar os componentes";
+        return r;
+    }
+    r.current = *wrapper && *layer && *manifest && (installed.wrapper.info.st_mode & S_IXUSR);
+    r.update_available = !r.current;
+    if (r.current) r.detail = "Coerente";
+    else {
+        if (!*wrapper) r.detail = "perflens-run";
+        if (!*layer) r.detail += r.detail.empty() ? "Layer" : ", layer";
+        if (!*manifest) r.detail += r.detail.empty() ? "Manifesto" : ", manifesto";
+    }
+    return r;
+}
+
 bool install_heroic_integration(std::string_view source_wrapper, std::string_view source_layer_dir,
                                 std::string_view version, std::string& error) {
     if (::geteuid() == 0) {
@@ -851,43 +894,93 @@ LaunchPlan compose_launch(const Application& app, std::string_view launcher, std
         plan.command = opts;
         return plan;
     }
+    auto is_env = [](const std::string& t) {
+        const auto eq = t.find('=');
+        if (eq == std::string::npos || eq == 0) return false;
+        const auto name = t.substr(0, eq);
+        if (!std::isalpha(static_cast<unsigned char>(name[0])) && name[0] != '_') return false;
+        return std::ranges::all_of(name, [](unsigned char c) { return std::isalnum(c) || c == '_'; });
+    };
+    auto base_name = [](std::string_view t) {
+        const auto pos = t.rfind('/');
+        return pos == std::string_view::npos ? t : t.substr(pos + 1);
+    };
+    auto is_run = [&](std::string_view t) { return base_name(t) == "perflens-run"; };
+    auto is_gamemode = [&](std::string_view t) { return base_name(t) == "gamemoderun"; };
+    auto is_wrapper = [&](std::string_view t) {
+        const auto b = base_name(t);
+        return b == "gamemoderun" || b == "mangohud" || b == "mangohud.x86_64" || b == "obs-gamecapture";
+    };
+    std::size_t command_marks{};
     bool has_run = false;
+    bool has_gamemode = false;
     for (const auto& t : tokens) {
-        if (t == "perflens-run" || t.ends_with("/perflens-run")) {
-            has_run = true;
-        }
+        if (t == "%command%") ++command_marks;
+        if (is_run(t)) has_run = true;
+        if (is_gamemode(t)) has_gamemode = true;
     }
-    if (has_run) {
-        plan.duplicated = true;
-        plan.warning = "launcher já presente; original preservado";
+    if (command_marks > 1) {
+        plan.unparsed = true;
+        plan.warning = "mais de um %command%; original preservado";
         plan.command = opts;
         return plan;
     }
+    if (has_run) {
+        plan.duplicated = true;
+        if (opts.find("PERFLENS_APP_ID=") == std::string::npos) {
+            plan.command = prefix + opts;
+            plan.warning = "launcher já presente; identidade acrescentada";
+        } else {
+            plan.warning = "launcher já presente; original preservado";
+            plan.command = opts;
+        }
+        return plan;
+    }
     std::string env;
-    std::string rest;
     std::size_t i = 0;
     for (; i < tokens.size(); ++i) {
-        if (tokens[i].find('=') != std::string::npos && tokens[i].find('/') == std::string::npos) {
-            env += tokens[i] + " ";
-        } else {
-            break;
-        }
+        if (is_env(tokens[i])) env += tokens[i] + " ";
+        else break;
     }
-    for (; i < tokens.size(); ++i) {
-        if (!rest.empty()) {
-            rest += ' ';
+    const auto body = std::vector<std::string>(tokens.begin() + static_cast<std::ptrdiff_t>(i), tokens.end());
+    if (command_marks == 1) {
+        std::string rest;
+        for (const auto& t : body) {
+            if (!rest.empty()) rest += ' ';
+            rest += t;
         }
-        rest += tokens[i];
+        const auto gm = gamemode && !has_gamemode ? " gamemoderun " : " ";
+        plan.command = env + prefix + quote(run) + gm + rest;
+        return plan;
     }
-    if (rest.find("%command%") != std::string::npos) {
-        plan.command = env + prefix + quote(run) + " " + rest;
-    } else if (rest.empty()) {
-        plan.command = env + prefix + core;
+    std::string wraps, args;
+    bool wrappers_done = false;
+    for (const auto& t : body) {
+        if (!wrappers_done && is_wrapper(t)) {
+            if (!wraps.empty()) wraps += ' ';
+            wraps += t;
+            if (is_gamemode(t)) has_gamemode = true;
+            continue;
+        }
+        wrappers_done = true;
+        if (is_wrapper(t)) {
+            plan.unparsed = true;
+            plan.warning = "wrappers misturados com argumentos; original preservado";
+            plan.command = opts;
+            return plan;
+        }
+        if (!args.empty()) args += ' ';
+        args += t;
+    }
+    const auto gm = gamemode && !has_gamemode ? "gamemoderun " : "";
+    std::string mid = quote(run) + " " + gm;
+    if (!wraps.empty()) mid += wraps + " ";
+    if (app.origin == Origin::Native && !app.native_path.empty()) {
+        plan.command = env + prefix + mid + quote(app.native_path);
+        if (!args.empty()) plan.command += " " + args;
     } else {
-        plan.command = env + prefix + quote(run) + (gamemode ? " gamemoderun " : " ") + rest;
-        if (app.origin == Origin::Steam && rest.find("%command%") == std::string::npos) {
-            plan.command += " %command%";
-        }
+        plan.command = env + prefix + mid + "%command%";
+        if (!args.empty()) plan.command += " " + args;
     }
     return plan;
 }

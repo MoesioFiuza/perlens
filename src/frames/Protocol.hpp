@@ -50,9 +50,13 @@ inline bool present_result_ok(std::int32_t result) noexcept {
     return result == vk_success || result == vk_suboptimal;
 }
 
+// pResults, quando presente, descreve cada alvo mesmo se o retorno agregado for erro.
+// Sem pResults: um alvo herda o agregado; vários alvos só são conhecidos em SUCCESS.
+// SUBOPTIMAL agregado com vários alvos e sem pResults permanece ambíguo.
 inline bool present_target_known(const Present& p, unsigned i) noexcept {
     if (i >= p.target_count || (p.flags & truncated)) return false;
-    return (p.flags & individual_results) || p.target_count == 1 || p.result == vk_success;
+    if (p.flags & individual_results) return true;
+    return p.target_count == 1 || p.result == vk_success;
 }
 
 inline bool present_target_valid(const Present& p, unsigned i) noexcept {

@@ -65,6 +65,18 @@ struct LaunchPlan {
 bool install_heroic_integration(std::string_view source_wrapper, std::string_view source_layer_dir,
                                 std::string_view version, std::string& error);
 bool remove_heroic_integration(std::string& error);
+
+struct ComponentIntegrity {
+    bool present{false};
+    bool current{false};
+    bool source_available{false};
+    bool update_available{false};
+    std::string detail;
+};
+[[nodiscard]] ComponentIntegrity inspect_capture_bundle(std::string_view installed_wrapper,
+                                                        std::string_view installed_layer_dir,
+                                                        std::string_view source_wrapper,
+                                                        std::string_view source_layer_dir);
 struct Artwork {
     std::string cover;
     std::string header;

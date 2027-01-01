@@ -11,6 +11,7 @@
 #include "frames/Protocol.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -259,57 +260,107 @@ struct PowerCorrelation {
     }
 };
 
-void compact_visual_series(std::vector<double>& ts, std::vector<double>& vs) {
+void compact_visual_series(std::vector<double>& ts, std::vector<double>& vs, std::vector<double>& ns) {
     if (ts.size() != vs.size() || ts.size() < 8) return;
+    if (ns.size() != ts.size()) ns.assign(ts.size(), 1.0);
     const auto t0 = ts.front();
     const auto t1 = ts.back();
     using Bucket = VisualBucket<double>;
     constexpr std::size_t buckets = kMaxVisualIntervals / (2 * Bucket::max_output);
     const bool ordered = t1 > t0 && std::isfinite(t1 - t0) && std::ranges::is_sorted(ts);
-    std::vector<double> nt, nv;
+    std::vector<double> nt, nv, nn;
     nt.reserve(kMaxVisualIntervals);
     nv.reserve(kMaxVisualIntervals);
+    nn.reserve(kMaxVisualIntervals);
     auto append = [&](double t, std::optional<double> v) {
         if (!v && !nv.empty() && !std::isfinite(nv.back())) return;
         nt.push_back(t);
         nv.push_back(v.value_or(std::numeric_limits<double>::quiet_NaN()));
+        nn.push_back(0);
     };
     Bucket bucket;
     std::size_t previous{};
+    double bucket_n{};
+    auto flush = [&] {
+        const auto start = nt.size();
+        bucket.visit(append);
+        if (bucket_n > 0 && start < nt.size()) {
+            for (auto j = nt.size(); j-- > start;) {
+                if (std::isfinite(nv[j])) { nn[j] = bucket_n; break; }
+            }
+        }
+        bucket = {};
+        bucket_n = 0;
+    };
     for (std::size_t i = 0; i < ts.size(); ++i) {
         // Clock regressions must not reorder values on opposite sides of a break.
         const auto k = ordered ? std::min(buckets - 1, std::size_t((ts[i] - t0) / (t1 - t0) * buckets))
                                : i * buckets / ts.size();
         if (k != previous) {
-            bucket.visit(append);
-            bucket = {};
+            flush();
             previous = k;
         }
         if (i && ts[i] < ts[i-1]) bucket.add(ts[i], {});
         bucket.add(ts[i], vs[i]);
+        if (std::isfinite(vs[i])) bucket_n += ns[i] > 0 ? ns[i] : 1.0;
     }
-    bucket.visit(append);
+    flush();
     ts.swap(nt);
     vs.swap(nv);
+    ns.swap(nn);
+}
+
+void compact_fps_series(std::vector<double>& ts, std::vector<double>& ns) {
+    if (ts.size() != ns.size() || ts.size() < 8) return;
+    const auto t0 = ts.front();
+    const auto t1 = ts.back();
+    if (!(t1 > t0) || !std::isfinite(t1 - t0) || !std::ranges::is_sorted(ts)) return;
+    constexpr std::size_t buckets = 400;
+    const auto width = (t1 - t0) / buckets;
+    if (!(width > 0)) return;
+    std::vector<double> sum(buckets), mid(buckets);
+    std::vector<bool> used(buckets);
+    for (std::size_t i = 0; i < ts.size(); ++i) {
+        if (!(ns[i] > 0)) continue;
+        const auto k = std::min(buckets - 1, std::size_t((ts[i] - t0) / (t1 - t0) * buckets));
+        sum[k] += ns[i];
+        mid[k] = t0 + (k + 0.5) * width;
+        used[k] = true;
+    }
+    ts.clear();
+    ns.clear();
+    for (std::size_t k = 0; k < buckets; ++k) {
+        if (!used[k]) continue;
+        ts.push_back(mid[k]);
+        ns.push_back(sum[k]);
+    }
 }
 
 void downsample_series(FrameSideStats& side, const std::vector<std::uint64_t>& iv) {
     side.series_t_s.clear();
     side.series_ft_ms.clear();
-    const std::size_t step = iv.size() / 240 + (iv.size() % 240 != 0);
+    side.series_n.clear();
+    side.fps_t_s.clear();
+    side.fps_n.clear();
     double t = 0;
-    for (std::size_t i = 0; i < iv.size();) {
-        VisualBucket<double> bucket;
-        const auto end = i + std::min(step, iv.size() - i);
-        for (; i < end; ++i) {
-            t += static_cast<double>(iv[i]) / 1e9;
-            if (!iv[i] || iv[i] > 1'000'000'000ull) bucket.add(t, {});
-            else bucket.add(t, iv[i] / 1e6);
+    for (auto ns : iv) {
+        t += static_cast<double>(ns) / 1e9;
+        if (!ns || ns > 1'000'000'000ull) {
+            side.series_t_s.push_back(t);
+            side.series_ft_ms.push_back(std::numeric_limits<double>::quiet_NaN());
+            side.series_n.push_back(0);
+            continue;
         }
-        bucket.visit([&](double time, std::optional<double> ms) {
-            side.series_t_s.push_back(time);
-            side.series_ft_ms.push_back(ms.value_or(std::numeric_limits<double>::quiet_NaN()));
-        });
+        side.series_t_s.push_back(t);
+        side.series_ft_ms.push_back(ns / 1e6);
+        side.series_n.push_back(1);
+        side.fps_t_s.push_back(t);
+        side.fps_n.push_back(1);
+    }
+    if (side.series_t_s.size() > 240) {
+        compact_visual_series(side.series_t_s, side.series_ft_ms, side.series_n);
+        compact_fps_series(side.fps_t_s, side.fps_n);
+        side.series_reduced = true;
     }
 }
 
@@ -451,10 +502,18 @@ void scan_frames(sqlite3* db, const std::string& id, const FrameStreamInfo& stre
     std::unordered_set<std::uint64_t> seen_targets;
     frames::EventDetector detector;
     auto visual = [&](std::int64_t t, std::optional<double> v) {
-        if (side.series_t_s.size() >= kMaxVisualIntervals)
-            compact_visual_series(side.series_t_s, side.series_ft_ms);
+        if (side.series_t_s.size() >= kMaxVisualIntervals) {
+            compact_visual_series(side.series_t_s, side.series_ft_ms, side.series_n);
+            compact_fps_series(side.fps_t_s, side.fps_n);
+            side.series_reduced = true;
+        }
         side.series_t_s.push_back(t / 1e9);
         side.series_ft_ms.push_back(v ? *v : std::numeric_limits<double>::quiet_NaN());
+        side.series_n.push_back(v ? 1.0 : 0.0);
+        if (v) {
+            side.fps_t_s.push_back(t / 1e9);
+            side.fps_n.push_back(1.0);
+        }
     };
     auto event = [&](const std::optional<frames::FrameEvent>& e) {
         if (!e) return;
@@ -486,18 +545,23 @@ void scan_frames(sqlite3* db, const std::string& id, const FrameStreamInfo& stre
             const auto new_loss = std::max(seq_gap, prod_gap);
             if (new_loss) { side.losses += static_cast<std::int64_t>(new_loss); lost_calls += static_cast<std::int64_t>(new_loss); }
             if ((epoch && epoch != ob.recording_epoch) || new_loss || (seq && p.sequence <= seq)
-                || (ob.quality & FrameObservation::known_quality)) gap(t);
+                || (ob.quality & FrameObservation::source_gap)
+                || (ob.quality & FrameObservation::clock_regression)) gap(t);
             seq = p.sequence; epoch = ob.recording_epoch; prev_dropped = p.dropped;
-            if (ob.quality & FrameObservation::known_quality) { ++excluded_calls; continue; }
+            if (ob.quality & FrameObservation::clock_regression) { ++excluded_calls; continue; }
+            bool selected = !swapchain;
             bool vk_ok = false;
+            bool saw_target = !swapchain;
             for (unsigned j = 0; j < p.target_count; ++j) {
                 if (swapchain && p.targets[j].swapchain != swapchain) continue;
+                saw_target = true;
                 vk_ok = frames::present_target_valid(p, j);
+                selected = true;
                 if (swapchain || vk_ok) break;
             }
+            if (swapchain && !saw_target) continue;
             if (!vk_ok) { gap(t); ++excluded_calls; continue; }
             const auto first_target = p.target_count ? p.targets[0].swapchain : 0;
-            bool selected = !swapchain;
             for (unsigned j = 0; j < p.target_count; ++j) {
                 const auto id = p.targets[j].swapchain;
                 if (id && seen_targets.size() < 8) seen_targets.insert(id);
@@ -534,6 +598,10 @@ void scan_frames(sqlite3* db, const std::string& id, const FrameStreamInfo& stre
     side.stream.targets.assign(seen_targets.begin(), seen_targets.end());
     std::sort(side.stream.targets.begin(), side.stream.targets.end());
     event(detector.finish());
+    if (side.fps_t_s.size() > 400) {
+        compact_fps_series(side.fps_t_s, side.fps_n);
+        side.series_reduced = true;
+    }
     side.presentations = static_cast<std::int64_t>(iv.size());
     side.interval_ns = side.observed_ns;
     if (side.observed_ns > 0)
@@ -912,9 +980,12 @@ FrameCompareResult compare_frame_sides(FrameSideStats a, FrameSideStats b) {
     r.comparability.push_back(cmp_item("upscaler", a.declared.upscaler, b.declared.upscaler));
     r.comparability.push_back(cmp_item("optiscaler", a.declared.optiscaler, b.declared.optiscaler));
 
-    const bool fg = (!a.declared.fg.empty() && a.declared.fg != "off" && a.declared.fg != "0")
-                    || (!b.declared.fg.empty() && b.declared.fg != "off" && b.declared.fg != "0");
-    if (a.declared.fg != b.declared.fg || a.declared.fg_mul != b.declared.fg_mul) {
+    auto fg_on = [](std::string v) {
+        for (auto& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return !v.empty() && v != "off" && v != "0" && v != "no" && v != "false" && v != "desligado";
+    };
+    const bool fg = fg_on(a.declared.fg) || fg_on(b.declared.fg);
+    if (fg || a.declared.fg != b.declared.fg || a.declared.fg_mul != b.declared.fg_mul) {
         r.mixed_semantics = true;
         r.limitations.emplace_back(
             "Semântica de captura: cada observação é um Present. Com FG, a origem das apresentações é indeterminada.");
@@ -1343,7 +1414,8 @@ std::string frame_compare_json(const FrameCompareResult& r) {
           << json_escape(s.summary.name) << "\",\"origin\":\"" << json_escape(s.summary.origin)
           << "\",\"stream\":\"" << json_escape(s.stream.identity) << "\",\"presentations\":" << s.presentations
           << ",\"losses\":" << s.losses << ",\"coverage\":" << s.summary.coverage_ratio
-          << ",\"fps\":" << s.frametime.fps << ",\"fg\":\"" << json_escape(s.declared.fg) << "\"}";
+          << ",\"fps\":" << (s.frametime.n ? json_num(s.frametime.fps) : "null")
+          << ",\"fg\":\"" << json_escape(s.declared.fg) << "\"}";
     };
     side('a', r.a);
     side('b', r.b);
